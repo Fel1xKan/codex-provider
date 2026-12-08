@@ -9,6 +9,11 @@ workflow moves it to the version being tagged.
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-08
+
+- Add `xpx run` to launch isolated temporary instances of `agy`, `codex`, `pi`, `claude`, and `opencode` with any configured provider or account, forwarding native agent flags and optionally sharing session history via `--share-session`.
+- Propagate model vision and input modalities to Pi (`input`) and OpenCode (`modalities` and `attachment`), refresh the shared model catalog during `xpx models sync`, and display input modalities in `xpx models list`.
+
 ## [2.4.0] - 2026-11-16
 
 - Keep Codex sessions resumable after switching providers by writing one fixed runtime provider key; existing sessions with historical keys are left untouched.
