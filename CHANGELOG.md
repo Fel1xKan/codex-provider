@@ -9,6 +9,10 @@ workflow moves it to the version being tagged.
 
 ## [Unreleased]
 
+## [2.5.1] - 2026-12-08
+
+- Restore host library search paths before spawning external agent CLIs from the standalone `xpx` binary so tools like `agy` and their `bash` subshells run cleanly without GLIBC version conflicts.
+
 ## [2.5.0] - 2026-12-08
 
 - Add `xpx run` to launch isolated temporary instances of `agy`, `codex`, `pi`, `claude`, and `opencode` with any configured provider or account, forwarding native agent flags and optionally sharing session history via `--share-session`.
