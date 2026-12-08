@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
 
+from lib.common.common_store import sanitize_subprocess_env
 from lib.common.errors import SwitchError
 
 
@@ -24,7 +24,7 @@ def login() -> dict[str, Any]:
         )
 
     with tempfile.TemporaryDirectory(prefix="agy_login_") as temp_dir:
-        env = dict(os.environ)
+        env = sanitize_subprocess_env()
         env["HOME"] = temp_dir
 
         print(f"initiating login session via {agy_binary}...")

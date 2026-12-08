@@ -9,7 +9,11 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
-from lib.common.common_store import atomic_write_bytes, ensure_private_dir
+from lib.common.common_store import (
+    atomic_write_bytes,
+    ensure_private_dir,
+    sanitize_subprocess_env,
+)
 from lib.common.errors import SwitchError
 from lib.xpx.adapters.base import (
     EphemeralLaunchSpec,
@@ -226,6 +230,7 @@ class ClaudeAdapter(TargetAdapter):
                 capture_output=True,
                 text=True,
                 timeout=1.5,
+                env=sanitize_subprocess_env(),
             )
             if res.returncode == 0:
                 agents = json.loads(res.stdout or "[]")
@@ -241,6 +246,7 @@ class ClaudeAdapter(TargetAdapter):
                         capture_output=True,
                         text=True,
                         timeout=3.0,
+                        env=sanitize_subprocess_env(),
                     )
                     if respawn_res.returncode == 0:
                         return (

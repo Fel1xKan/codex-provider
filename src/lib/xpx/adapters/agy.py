@@ -8,7 +8,11 @@ from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
-from lib.common.common_store import atomic_write_bytes, ensure_private_dir
+from lib.common.common_store import (
+    atomic_write_bytes,
+    ensure_private_dir,
+    sanitize_subprocess_env,
+)
 from lib.common.constants import SECRET_FILE_MODE
 from lib.common.errors import SwitchError
 from lib.common.jwt_helper import parse_jwt_claims
@@ -167,6 +171,7 @@ class AgyAdapter(TargetAdapter):
                     capture_output=True,
                     text=True,
                     timeout=1.0,
+                    env=sanitize_subprocess_env(),
                 )
                 if res.returncode == 0 and res.stdout.strip() == "active":
                     has_systemd_svc = True
@@ -195,6 +200,7 @@ class AgyAdapter(TargetAdapter):
                 capture_output=True,
                 text=True,
                 timeout=3.0,
+                env=sanitize_subprocess_env(),
             )
             if res.returncode == 0:
                 return True, "Refreshed antigravity-cli-daemon service."

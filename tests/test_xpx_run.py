@@ -422,3 +422,78 @@ def test_run_dry_run_keep_tmp_env_errors_and_exit_code(
 
     assert xpx_main(["run", "--env", "INVALID_NO_EQUALS", "pi", "providerB"]) == 1
     assert "KEY=VALUE" in capsys.readouterr().err
+
+
+def test_sanitize_subprocess_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    from lib.common.common_store import sanitize_subprocess_env
+
+    # 1. Non-frozen environment keeps LD_LIBRARY_PATH intact
+    monkeypatch.delattr(sys, "frozen", raising=False)
+    monkeypatch.delattr(sys, "_MEIPASS", raising=False)
+    non_frozen = sanitize_subprocess_env({"LD_LIBRARY_PATH": "/custom/lib"})
+    assert non_frozen["LD_LIBRARY_PATH"] == "/custom/lib"
+
+    # 2. Frozen + empty LD_LIBRARY_PATH_ORIG drops both variables
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", "/tmp/_MEIHw732n", raising=False)
+    cleaned_empty = sanitize_subprocess_env(
+        {
+            "LD_LIBRARY_PATH": "/tmp/_MEIHw732n",
+            "LD_LIBRARY_PATH_ORIG": "",
+            "PATH": "/usr/bin",
+        }
+    )
+    assert "LD_LIBRARY_PATH" not in cleaned_empty
+    assert "LD_LIBRARY_PATH_ORIG" not in cleaned_empty
+    assert cleaned_empty["PATH"] == "/usr/bin"
+
+    # 3. Frozen + non-empty LD_LIBRARY_PATH_ORIG restores original value
+    cleaned_orig = sanitize_subprocess_env(
+        {
+            "LD_LIBRARY_PATH": f"/tmp/_MEIHw732n{os.pathsep}/opt/user/lib",
+            "LD_LIBRARY_PATH_ORIG": "/opt/user/lib",
+        }
+    )
+    assert cleaned_orig["LD_LIBRARY_PATH"] == "/opt/user/lib"
+    assert "LD_LIBRARY_PATH_ORIG" not in cleaned_orig
+
+    # 4. Frozen without *_ORIG strips only _MEIPASS entries and keeps user paths
+    cleaned_stripped = sanitize_subprocess_env(
+        {
+            "LD_LIBRARY_PATH": f"/tmp/_MEIHw732n{os.pathsep}/opt/custom/lib",
+            "DYLD_LIBRARY_PATH": "/tmp/_MEIHw732n",
+        }
+    )
+    assert cleaned_stripped["LD_LIBRARY_PATH"] == "/opt/custom/lib"
+    assert "DYLD_LIBRARY_PATH" not in cleaned_stripped
+
+
+def test_run_agy_strips_pyinstaller_ld_library_path(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    _seed_providers_and_accounts(isolated_env)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", "/tmp/_MEIHw732n", raising=False)
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/tmp/_MEIHw732n")
+    monkeypatch.setenv("LD_LIBRARY_PATH_ORIG", "")
+
+    captured_env: dict[str, str] = {}
+
+    def fake_run(
+        cmd: list[str], env: dict[str, str] | None = None, check: bool = False
+    ) -> subprocess.CompletedProcess[str]:
+        assert env is not None
+        captured_env.update(env)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(shutil, "which", lambda name, path=None: f"/usr/bin/{name}")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    rc = xpx_main(["run", "agy", "accountB", "--print", "hi"])
+    assert rc == 0
+    assert "LD_LIBRARY_PATH" not in captured_env
+    assert "LD_LIBRARY_PATH_ORIG" not in captured_env

@@ -12,7 +12,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from lib.common.common_store import chmod_if_supported, ensure_private_dir
+from lib.common.common_store import (
+    chmod_if_supported,
+    ensure_private_dir,
+    sanitize_subprocess_env,
+)
 from lib.common.errors import SwitchError
 
 
@@ -85,7 +89,7 @@ def run_probe_command(
             timeout=timeout,
             encoding="utf-8",
             errors="replace",
-            env=env,
+            env=sanitize_subprocess_env(env),
         )
     except subprocess.TimeoutExpired:
         return False, f"timed out after {timeout}s"
@@ -116,6 +120,7 @@ def count_active_cli_instances(
             capture_output=True,
             text=True,
             timeout=1.5,
+            env=sanitize_subprocess_env(),
         )
         count = 0
         for line in res.stdout.splitlines()[1:]:
@@ -272,6 +277,7 @@ class TargetAdapter(ABC):
                 capture_output=True,
                 text=True,
                 timeout=1.5,
+                env=sanitize_subprocess_env(),
             )
             out = (res.stdout or res.stderr or "").strip()
             match = re.search(r"(\d+\.\d+\.\d+(?:-[\w\.]+)?|\d+\.\d+)", out)
@@ -298,7 +304,7 @@ class TargetAdapter(ABC):
             if dry_run:
                 return True, f"would execute: {' '.join(cmd)}"
             try:
-                res = subprocess.run(cmd, check=False)
+                res = subprocess.run(cmd, env=sanitize_subprocess_env(), check=False)
                 if res.returncode == 0:
                     if hasattr(self, "_cached_cli_version"):
                         delattr(self, "_cached_cli_version")
@@ -333,7 +339,13 @@ class TargetAdapter(ABC):
             if dry_run:
                 return True, f"would execute: {' '.join(cmd)}"
             try:
-                res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                res = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    env=sanitize_subprocess_env(),
+                    check=False,
+                )
                 if res.returncode == 0:
                     if hasattr(self, "_cached_cli_version"):
                         delattr(self, "_cached_cli_version")
@@ -356,7 +368,13 @@ class TargetAdapter(ABC):
             if dry_run:
                 return True, f"would execute: {' '.join(cmd)}"
             try:
-                res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                res = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    env=sanitize_subprocess_env(),
+                    check=False,
+                )
                 if res.returncode == 0:
                     if hasattr(self, "_cached_cli_version"):
                         delattr(self, "_cached_cli_version")

@@ -9,6 +9,7 @@ import subprocess
 import sys
 from typing import Any
 
+from lib.common.common_store import sanitize_subprocess_env
 from lib.common.errors import SwitchError
 from lib.xpx.adapters.registry import get_adapter
 from lib.xpx.commands.cmd_apply import (
@@ -131,6 +132,7 @@ def run_ephemeral(args: Any) -> int:
         share_session=share_session,
         keep_tmp=keep_tmp,
     ) as launch:
+        launch.env = sanitize_subprocess_env(launch.env)
         launch.env.update(env_overrides)
         cmd = [*launch.cmd_prefix, *agent_args]
 

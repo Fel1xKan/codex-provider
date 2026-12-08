@@ -5,7 +5,7 @@ import json
 import os
 import sys
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +29,64 @@ def chmod_if_supported(path: Path, mode: int) -> None:
     if os.name == "posix":
         with suppress(OSError):
             path.chmod(mode)
+
+
+_LIBRARY_PATH_ENV_PAIRS: tuple[tuple[str, str], ...] = (
+    ("LD_LIBRARY_PATH", "LD_LIBRARY_PATH_ORIG"),
+    ("DYLD_LIBRARY_PATH", "DYLD_LIBRARY_PATH_ORIG"),
+    ("DYLD_FALLBACK_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH_ORIG"),
+    ("LIBPATH", "LIBPATH_ORIG"),
+)
+
+
+def _is_meipass_entry(entry: str, meipass_norm: str) -> bool:
+    if not entry:
+        return False
+    norm = os.path.normcase(os.path.normpath(entry))
+    return norm == meipass_norm or norm.startswith(meipass_norm + os.sep)
+
+
+def sanitize_subprocess_env(
+    env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Restore dynamic library search paths when running inside PyInstaller.
+
+    PyInstaller's one-file bootloader prepends ``sys._MEIPASS`` to
+    ``LD_LIBRARY_PATH`` (and saves the pre-launch value in
+    ``LD_LIBRARY_PATH_ORIG``). External binaries spawned by ``xpx`` (such as
+    ``agy`` and its ``bash`` subshells) must not inherit ``_MEIPASS`` or they
+    can fail with GLIBC version mismatches against bundled shared libraries.
+    """
+    cleaned = dict(os.environ if env is None else env)
+    meipass = getattr(sys, "_MEIPASS", None)
+    frozen = bool(getattr(sys, "frozen", False) or meipass)
+    if not frozen:
+        return cleaned
+
+    meipass_norm = os.path.normcase(os.path.normpath(str(meipass))) if meipass else None
+
+    for var, orig_var in _LIBRARY_PATH_ENV_PAIRS:
+        if orig_var in cleaned:
+            orig_val = cleaned.pop(orig_var)
+            if orig_val:
+                cleaned[var] = orig_val
+            else:
+                cleaned.pop(var, None)
+        elif var in cleaned:
+            if meipass_norm:
+                kept = [
+                    p
+                    for p in cleaned[var].split(os.pathsep)
+                    if p and not _is_meipass_entry(p, meipass_norm)
+                ]
+                if kept:
+                    cleaned[var] = os.pathsep.join(kept)
+                else:
+                    cleaned.pop(var, None)
+            else:
+                cleaned.pop(var, None)
+
+    return cleaned
 
 
 def ensure_private_dir(path: Path) -> None:

@@ -11,6 +11,7 @@ import urllib.request
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from lib.common.common_store import sanitize_subprocess_env
 from lib.common.constants import MAX_HTTP_BODY_BYTES, VERSION
 from lib.common.errors import SwitchError
 from lib.common.jwt_helper import parse_jwt_claims
@@ -47,6 +48,7 @@ def _antigravity_user_agent() -> str:
                 capture_output=True,
                 text=True,
                 timeout=3,
+                env=sanitize_subprocess_env(),
                 check=False,
             )
             match = re.search(r"\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?", result.stdout)
