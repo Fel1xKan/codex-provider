@@ -4,10 +4,16 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
+
+from lib.common.common_store import chmod_if_supported, ensure_private_dir
+from lib.common.errors import SwitchError
 
 
 def normalize_input_modalities(
@@ -178,6 +184,52 @@ class MergedProviderSpec:
     options: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass
+class EphemeralLaunchSpec:
+    """Launch specification for an isolated temporary agent run."""
+
+    binary: str
+    cmd_prefix: list[str]
+    env: dict[str, str]
+    temp_dir: Path | None = None
+    notes: list[str] = field(default_factory=list)
+
+
+def make_ephemeral_dir(prefix: str) -> Path:
+    """Create a private (0700) temporary directory for an ephemeral run."""
+    path = Path(tempfile.mkdtemp(prefix=prefix))
+    chmod_if_supported(path, 0o700)
+    return path
+
+
+def cleanup_ephemeral_dir(path: Path | None, *, keep: bool = False) -> None:
+    """Remove an ephemeral directory unless retention was requested."""
+    if path is not None and not keep:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def symlink_dir_entries(
+    src_dir: Path,
+    dst_dir: Path,
+    *,
+    exclude: set[str] | frozenset[str] = frozenset(),
+    exclude_prefixes: tuple[str, ...] = (),
+) -> None:
+    """Overlay-symlink entries from src_dir into dst_dir, skipping excluded names."""
+    if not src_dir.is_dir():
+        return
+    ensure_private_dir(dst_dir)
+    for entry in src_dir.iterdir():
+        name = entry.name
+        if name in exclude or any(name.startswith(p) for p in exclude_prefixes):
+            continue
+        dst = dst_dir / name
+        if dst.exists() or dst.is_symlink():
+            continue
+        with suppress(OSError):
+            dst.symlink_to(entry)
+
+
 class TargetAdapter(ABC):
     """Abstract base class for all target client adapters."""
 
@@ -190,6 +242,7 @@ class TargetAdapter(ABC):
     supports_fast: bool = False
     supports_web_search: bool = False
     supports_wire_api: bool = False
+    supports_ephemeral_run: bool = False
 
     def get_binary_path(self) -> str | None:
         """Locate executable binary for this agent CLI."""
@@ -349,6 +402,21 @@ class TargetAdapter(ABC):
         Returns (success, stdout/summary or error message).
         """
         pass
+
+    @contextmanager
+    def ephemeral_run_context(
+        self,
+        *,
+        spec: MergedProviderSpec | None = None,
+        account: Any | None = None,
+        share_session: bool = False,
+        keep_tmp: bool = False,
+    ) -> Iterator[EphemeralLaunchSpec]:
+        """Prepare an isolated temporary environment for launching this agent."""
+        raise SwitchError(
+            f"target client '{self.name}' does not support ephemeral 'xpx run'"
+        )
+        yield  # pragma: no cover
 
     def _probe_env_for_spec(
         self, spec: MergedProviderSpec | None

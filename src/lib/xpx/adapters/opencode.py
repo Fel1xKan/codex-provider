@@ -6,6 +6,8 @@ import os
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -15,12 +17,16 @@ from lib.common.common_store import atomic_write_bytes, ensure_private_dir
 from lib.common.constants import SECRET_FILE_MODE
 from lib.common.errors import SwitchError
 from lib.xpx.adapters.base import (
+    EphemeralLaunchSpec,
     MergedProviderSpec,
     TargetAdapter,
     TargetStatus,
+    cleanup_ephemeral_dir,
     count_active_cli_instances,
+    make_ephemeral_dir,
     normalize_input_modalities,
     run_probe_command,
+    symlink_dir_entries,
 )
 from lib.xpx.models.catalog import get_consolidated_provider_models
 from lib.xpx.store.catalog_store import ModelMetadata
@@ -163,6 +169,7 @@ class OpenCodeAdapter(TargetAdapter):
     supported_protocols = ["openai"]
     binary_name = "opencode"
     package_name = "opencode-ai"
+    supports_ephemeral_run = True
 
     def __init__(
         self,
@@ -547,3 +554,73 @@ class OpenCodeAdapter(TargetAdapter):
                 pass
 
         return False, ""
+
+    @contextmanager
+    def ephemeral_run_context(
+        self,
+        *,
+        spec: MergedProviderSpec | None = None,
+        account: Any | None = None,
+        share_session: bool = False,
+        keep_tmp: bool = False,
+    ) -> Iterator[EphemeralLaunchSpec]:
+        if spec is None:
+            raise SwitchError("provider specification required for opencode")
+
+        tmp_root = make_ephemeral_dir("xpx-run-opencode-")
+        tmp_cfg = tmp_root / "config"
+        tmp_data = tmp_root / "data"
+        tmp_state = tmp_root / "state"
+        try:
+            ensure_private_dir(tmp_cfg)
+            ensure_private_dir(tmp_data)
+            ensure_private_dir(tmp_state)
+
+            symlink_dir_entries(
+                self.config_dir_path,
+                tmp_cfg,
+                exclude=set(CONFIG_NAMES) | {"models.json"},
+            )
+            src_cfg = self.find_config_file()
+            if src_cfg.is_file():
+                with contextlib.suppress(Exception):
+                    parsed = json5.loads(src_cfg.read_text(encoding="utf-8"))
+                    if isinstance(parsed, dict):
+                        atomic_write_bytes(
+                            tmp_cfg / "opencode.json",
+                            (
+                                json.dumps(parsed, indent=2, ensure_ascii=False) + "\n"
+                            ).encode("utf-8"),
+                        )
+
+            exclude_data = {"auth.json", "account.json"}
+            if not share_session:
+                exclude_data |= {
+                    "opencode.db",
+                    "opencode.db-shm",
+                    "opencode.db-wal",
+                    "storage",
+                    "snapshot",
+                }
+            symlink_dir_entries(self.data_dir_path, tmp_data, exclude=exclude_data)
+
+            OpenCodeAdapter(config_dir=tmp_cfg, data_dir=tmp_data).apply(spec)
+
+            env = dict(os.environ)
+            env["OPENCODE_CONFIG_DIR"] = str(tmp_cfg)
+            env["OPENCODE_DATA_DIR"] = str(tmp_data)
+            env["XDG_STATE_HOME"] = str(tmp_state)
+            if share_session:
+                ensure_private_dir(self.data_dir_path)
+                env["OPENCODE_DB"] = str(self.data_dir_path / "opencode.db")
+            else:
+                env["OPENCODE_DB"] = str(tmp_data / "opencode.db")
+
+            yield EphemeralLaunchSpec(
+                binary=self.binary_name,
+                cmd_prefix=[self.binary_name],
+                env=env,
+                temp_dir=tmp_root,
+            )
+        finally:
+            cleanup_ephemeral_dir(tmp_root, keep=keep_tmp)

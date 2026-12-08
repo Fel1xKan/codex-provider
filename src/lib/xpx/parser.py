@@ -3,9 +3,9 @@ from __future__ import annotations
 import argparse
 
 from lib.common.constants import VERSION
-from lib.xpx.parsers import accounts, agents, apply, models, providers, system
+from lib.xpx.parsers import accounts, agents, apply, models, providers, run, system
 
-_MODULES = (providers, models, apply, accounts, system, agents)
+_MODULES = (providers, models, apply, run, accounts, system, agents)
 
 
 def build_parser(prog: str = "xpx") -> argparse.ArgumentParser:

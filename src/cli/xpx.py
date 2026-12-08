@@ -6,14 +6,19 @@ from collections.abc import Sequence
 
 from lib.common.errors import SwitchError
 from lib.xpx.parser import build_parser
+from lib.xpx.parsers.run import split_run_argv
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     effective_args = list(argv) if argv is not None else sys.argv[1:]
+    agent_args: list[str] = []
+    parse_args_list = effective_args
+    if effective_args and effective_args[0] == "run":
+        parse_args_list, agent_args = split_run_argv(effective_args)
 
     # 1. First-run legacy migration check
     if not any(
-        a in effective_args
+        a in parse_args_list
         for a in ("-V", "--version", "-h", "--help", "migrate", "--dry-run")
     ):
         from lib.xpx.commands.cmd_import_export import auto_migrate_legacy_if_needed
@@ -38,7 +43,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         return run_interactive_main()
 
-    args = parser.parse_args(effective_args)
+    args = parser.parse_args(parse_args_list)
+    if effective_args and effective_args[0] == "run":
+        args.agent_args = agent_args
 
     if not hasattr(args, "func"):
         parser.print_help()

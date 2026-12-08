@@ -4,7 +4,8 @@ import json
 import os
 import shutil
 import subprocess
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from lib.common.common_store import atomic_write_bytes, ensure_private_dir
@@ -12,11 +13,15 @@ from lib.common.constants import SECRET_FILE_MODE
 from lib.common.errors import SwitchError
 from lib.common.jwt_helper import parse_jwt_claims
 from lib.xpx.adapters.base import (
+    EphemeralLaunchSpec,
     MergedProviderSpec,
     TargetAdapter,
     TargetStatus,
+    cleanup_ephemeral_dir,
     count_active_cli_instances,
+    make_ephemeral_dir,
     run_probe_command,
+    symlink_dir_entries,
 )
 from lib.xpx.store.account_store import AccountSpec
 
@@ -36,6 +41,7 @@ class AgyAdapter(TargetAdapter):
     display_name = "Antigravity CLI"
     supported_protocols = ["google-oauth"]
     binary_name = "agy"
+    supports_ephemeral_run = True
     install_guide = (
         "Please install Antigravity CLI (AGY) according to your "
         "organization's setup guide."
@@ -196,3 +202,63 @@ class AgyAdapter(TargetAdapter):
             pass
 
         return False, ""
+
+    @contextmanager
+    def ephemeral_run_context(
+        self,
+        *,
+        spec: MergedProviderSpec | None = None,
+        account: AccountSpec | None = None,
+        share_session: bool = False,
+        keep_tmp: bool = False,
+    ) -> Iterator[EphemeralLaunchSpec]:
+        if account is None:
+            raise SwitchError(
+                "Antigravity uses Google OAuth accounts. "
+                "Specify an account (e.g. 'xpx run agy <account>')."
+            )
+
+        real_home = Path.home()
+        tmp_home = make_ephemeral_dir("xpx-run-agy-")
+        try:
+            symlink_dir_entries(real_home, tmp_home, exclude={".gemini"})
+            tmp_gemini = tmp_home / ".gemini"
+            ensure_private_dir(tmp_gemini)
+            symlink_dir_entries(
+                real_home / ".gemini", tmp_gemini, exclude={"antigravity-cli"}
+            )
+
+            tmp_cli = tmp_gemini / "antigravity-cli"
+            ensure_private_dir(tmp_cli)
+            exclude_cli = {
+                "antigravity-oauth-token",
+                "jetski-standalone-oauth-token",
+                "daemon",
+                "cli.log",
+            }
+            if not share_session:
+                exclude_cli |= {
+                    "conversations",
+                    "brain",
+                    "history.jsonl",
+                    "conversation_summaries.db",
+                    "conversation_summaries.db-shm",
+                    "conversation_summaries.db-wal",
+                }
+            symlink_dir_entries(self.cli_dir_path, tmp_cli, exclude=exclude_cli)
+
+            AgyAdapter(cli_dir=tmp_cli).apply_account(account)
+
+            env = dict(os.environ)
+            env["HOME"] = str(tmp_home)
+            env.pop("AGY_CLI_DIR", None)
+            env.pop("AGY_HOME", None)
+
+            yield EphemeralLaunchSpec(
+                binary=self.binary_name,
+                cmd_prefix=[self.binary_name],
+                env=env,
+                temp_dir=tmp_home,
+            )
+        finally:
+            cleanup_ephemeral_dir(tmp_home, keep=keep_tmp)

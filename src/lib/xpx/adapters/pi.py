@@ -4,18 +4,25 @@ import contextlib
 import json
 import os
 import shutil
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 from lib.common.common_store import atomic_write_bytes, ensure_private_dir
+from lib.common.errors import SwitchError
 from lib.xpx.adapters.base import (
+    EphemeralLaunchSpec,
     MergedProviderSpec,
     TargetAdapter,
     TargetStatus,
+    cleanup_ephemeral_dir,
+    make_ephemeral_dir,
     normalize_input_modalities,
     run_probe_command,
+    symlink_dir_entries,
 )
 from lib.xpx.store.catalog_store import ModelMetadata
 
@@ -116,6 +123,7 @@ class PiAdapter(TargetAdapter):
     supported_protocols = ["openai", "anthropic"]
     binary_name = "pi"
     package_name = "@earendil-works/pi-coding-agent"
+    supports_ephemeral_run = True
 
     def __init__(
         self,
@@ -646,3 +654,43 @@ class PiAdapter(TargetAdapter):
 
         cmd.append(prompt)
         return run_probe_command(cmd, timeout, env=env)
+
+    @contextmanager
+    def ephemeral_run_context(
+        self,
+        *,
+        spec: MergedProviderSpec | None = None,
+        account: Any | None = None,
+        share_session: bool = False,
+        keep_tmp: bool = False,
+    ) -> Iterator[EphemeralLaunchSpec]:
+        if spec is None:
+            raise SwitchError("provider specification required for pi")
+
+        tmp_root = make_ephemeral_dir("xpx-run-pi-")
+        tmp_agent = tmp_root / "agent"
+        tmp_cfg = tmp_root / "config.yaml"
+        try:
+            ensure_private_dir(tmp_agent)
+            exclude = {"auth.json", "models.json", "settings.json"}
+            if not share_session:
+                exclude |= {"sessions", "run-history.jsonl"}
+            symlink_dir_entries(self.agent_dir, tmp_agent, exclude=exclude)
+
+            if self.settings_path.is_file():
+                with contextlib.suppress(OSError):
+                    shutil.copy2(self.settings_path, tmp_agent / "settings.json")
+
+            PiAdapter(config_path=tmp_cfg, agent_dir=tmp_agent).apply(spec)
+
+            env = dict(os.environ)
+            env["PI_CODING_AGENT_DIR"] = str(tmp_agent)
+            env["PI_CONFIG_PATH"] = str(tmp_cfg)
+            yield EphemeralLaunchSpec(
+                binary=self.binary_name,
+                cmd_prefix=[self.binary_name],
+                env=env,
+                temp_dir=tmp_root,
+            )
+        finally:
+            cleanup_ephemeral_dir(tmp_root, keep=keep_tmp)

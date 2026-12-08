@@ -4,16 +4,22 @@ import json
 import os
 import shutil
 import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
 from lib.common.common_store import atomic_write_bytes, ensure_private_dir
 from lib.common.errors import SwitchError
 from lib.xpx.adapters.base import (
+    EphemeralLaunchSpec,
     MergedProviderSpec,
     TargetAdapter,
     TargetStatus,
+    cleanup_ephemeral_dir,
+    make_ephemeral_dir,
     run_probe_command,
+    symlink_dir_entries,
 )
 
 
@@ -34,6 +40,7 @@ class ClaudeAdapter(TargetAdapter):
 
     binary_name = "claude"
     package_name = "@anthropic-ai/claude-code"
+    supports_ephemeral_run = True
 
     def __init__(self, settings_path: Path | None = None) -> None:
         self._settings_path = settings_path
@@ -244,3 +251,56 @@ class ClaudeAdapter(TargetAdapter):
             pass
 
         return False, ""
+
+    @contextmanager
+    def ephemeral_run_context(
+        self,
+        *,
+        spec: MergedProviderSpec | None = None,
+        account: Any | None = None,
+        share_session: bool = False,
+        keep_tmp: bool = False,
+    ) -> Iterator[EphemeralLaunchSpec]:
+        if spec is None:
+            raise SwitchError("provider specification required for claude")
+
+        tmp_root = make_ephemeral_dir("xpx-run-claude-")
+        try:
+            env = dict(os.environ)
+            env.pop("CLAUDE_CODE_EFFORT_LEVEL", None)
+
+            if share_session:
+                settings_file = tmp_root / "settings.json"
+                ClaudeAdapter(settings_path=settings_file).apply(spec)
+                cmd_prefix = [self.binary_name, "--settings", str(settings_file)]
+            else:
+                tmp_cfg_dir = tmp_root / "claude-config"
+                ensure_private_dir(tmp_cfg_dir)
+                symlink_dir_entries(
+                    self.path.parent,
+                    tmp_cfg_dir,
+                    exclude={"settings.json", "projects", "history.jsonl"},
+                )
+                settings_file = tmp_cfg_dir / "settings.json"
+                if self.path.is_file():
+                    with suppress(OSError):
+                        shutil.copy2(self.path, settings_file)
+                ClaudeAdapter(settings_path=settings_file).apply(spec)
+                env["CLAUDE_CONFIG_DIR"] = str(tmp_cfg_dir)
+                cmd_prefix = [self.binary_name]
+
+            generated = json.loads(settings_file.read_text(encoding="utf-8"))
+            gen_env = generated.get("env")
+            if isinstance(gen_env, dict):
+                for k, v in gen_env.items():
+                    if isinstance(k, str) and isinstance(v, str):
+                        env[k] = v
+
+            yield EphemeralLaunchSpec(
+                binary=self.binary_name,
+                cmd_prefix=cmd_prefix,
+                env=env,
+                temp_dir=tmp_root,
+            )
+        finally:
+            cleanup_ephemeral_dir(tmp_root, keep=keep_tmp)

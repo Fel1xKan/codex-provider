@@ -6,6 +6,8 @@ import os
 import shutil
 import signal
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -15,11 +17,15 @@ from lib.common.common_store import atomic_write_bytes, ensure_private_dir
 from lib.common.constants import SECRET_FILE_MODE
 from lib.common.errors import SwitchError
 from lib.xpx.adapters.base import (
+    EphemeralLaunchSpec,
     MergedProviderSpec,
     TargetAdapter,
     TargetStatus,
+    cleanup_ephemeral_dir,
     count_active_cli_instances,
+    make_ephemeral_dir,
     run_probe_command,
+    symlink_dir_entries,
 )
 from lib.xpx.models.catalog import get_consolidated_provider_models
 from lib.xpx.store.catalog_store import ModelMetadata
@@ -187,6 +193,7 @@ class CodexAdapter(TargetAdapter):
     supports_fast = True
     supports_web_search = True
     supports_wire_api = True
+    supports_ephemeral_run = True
 
     def __init__(self, home: Path | None = None) -> None:
         self._home = home
@@ -574,3 +581,61 @@ class CodexAdapter(TargetAdapter):
             f"Stopped the stale Codex daemon (pid {pid}); the next Codex launch "
             "starts a fresh daemon that reads the applied credentials."
         )
+
+    @contextmanager
+    def ephemeral_run_context(
+        self,
+        *,
+        spec: MergedProviderSpec | None = None,
+        account: Any | None = None,
+        share_session: bool = False,
+        keep_tmp: bool = False,
+    ) -> Iterator[EphemeralLaunchSpec]:
+        if spec is None:
+            raise SwitchError("provider specification required for codex")
+
+        tmp_home = make_ephemeral_dir("xpx-run-codex-")
+        tmp_adapter = CodexAdapter(home=tmp_home)
+        try:
+            exclude = {
+                "auth.json",
+                "config.toml",
+                "models.json",
+                "app-server-daemon",
+                "app-server-control",
+                "daemon.pid",
+                "daemon.sock",
+            }
+            if not share_session:
+                exclude |= {
+                    "sessions",
+                    "history.jsonl",
+                    "memories",
+                    "memories_1.sqlite",
+                    "goals_1.sqlite",
+                    "queue_1.sqlite",
+                }
+            symlink_dir_entries(
+                self.home_dir,
+                tmp_home,
+                exclude=exclude,
+                exclude_prefixes=("auth.json.", "config.toml.bak."),
+            )
+            if self.config_path.is_file():
+                with contextlib.suppress(OSError):
+                    shutil.copy2(self.config_path, tmp_home / "config.toml")
+
+            tmp_adapter.apply(spec)
+
+            env = dict(os.environ)
+            env["CODEX_HOME"] = str(tmp_home)
+            yield EphemeralLaunchSpec(
+                binary=self.binary_name,
+                cmd_prefix=[self.binary_name],
+                env=env,
+                temp_dir=tmp_home,
+            )
+        finally:
+            with contextlib.suppress(Exception):
+                tmp_adapter.refresh_daemon(force=True)
+            cleanup_ephemeral_dir(tmp_home, keep=keep_tmp)
