@@ -5,8 +5,30 @@ import re
 import shutil
 import subprocess
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
+
+
+def normalize_input_modalities(
+    modalities: Sequence[str] | None,
+    allowed: tuple[str, ...],
+) -> list[str]:
+    """Filter and deduplicate input modalities, keeping 'text' first."""
+    allowed_set = set(allowed)
+    cleaned: list[str] = []
+    for mod in modalities or ():
+        if not isinstance(mod, str):
+            continue
+        norm = mod.strip().lower()
+        if norm in allowed_set and norm not in cleaned:
+            cleaned.append(norm)
+    if "text" not in cleaned:
+        cleaned.insert(0, "text")
+    elif cleaned[0] != "text":
+        cleaned.remove("text")
+        cleaned.insert(0, "text")
+    return cleaned
 
 
 def find_node_package_manager() -> str | None:

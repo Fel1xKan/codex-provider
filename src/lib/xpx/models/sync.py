@@ -7,7 +7,11 @@ from typing import Any
 
 from lib.common.constants import MAX_HTTP_BODY_BYTES, VERSION
 from lib.common.errors import SwitchError
-from lib.xpx.models.catalog import enrich_model_metadata, refresh_active_adapters
+from lib.xpx.models.catalog import (
+    enrich_model_metadata,
+    refresh_active_adapters,
+    refresh_shared_catalog,
+)
 from lib.xpx.store.catalog_store import CatalogStore, ProviderCatalog
 from lib.xpx.store.provider_store import ProviderStore
 
@@ -100,6 +104,8 @@ def sync_provider_models(
     cat = cat_store.get(provider_name)
     if cat is None:
         cat = ProviderCatalog(provider=provider_name, updated_at="")
+
+    refresh_shared_catalog()
 
     for mid in model_ids:
         existing = cat.models.get(mid)

@@ -1362,3 +1362,152 @@ def test_test_deep_dispatches_to_clients(monkeypatch) -> None:
 
     cmd_test_ping.run_test(type("Args", (), {"deep": False})())
     assert called["deep"] is False
+
+
+def test_pi_model_input_modalities_propagation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lib.xpx.adapters.pi import _build_pi_model_entry
+    from lib.xpx.models.catalog import add_model_to_catalog
+    from lib.xpx.store.catalog_store import ModelMetadata
+    from lib.xpx.store.provider_store import ProviderSpec, ProviderStore
+
+    # 1. Direct entry building: vision, text-only, and filtering unsupported modalities
+    vision_meta = ModelMetadata(
+        id="deepseek-v4.1-flash",
+        display_name="DeepSeek V4.1 Flash",
+        input_modalities=["text", "image"],
+    )
+    assert _build_pi_model_entry(vision_meta)["input"] == ["text", "image"]
+
+    text_meta = ModelMetadata(
+        id="deepseek-v4-flash",
+        display_name="DeepSeek V4 Flash",
+        input_modalities=["text"],
+    )
+    assert _build_pi_model_entry(text_meta)["input"] == ["text"]
+
+    multimodal_meta = ModelMetadata(
+        id="gemini-4-argon",
+        display_name="Gemini 4 Argon",
+        input_modalities=["audio", "image", "text", "video"],
+    )
+    assert _build_pi_model_entry(multimodal_meta)["input"] == ["text", "image"]
+
+    # 2. End-to-end: catalog + custom --modalities -> PiAdapter.apply -> models.json
+    xpx_home = tmp_path / ".xpx"
+    pi_home = tmp_path / "pi-home"
+    monkeypatch.setenv("XPX_HOME", str(xpx_home))
+    monkeypatch.setenv("PI_HOME", str(pi_home))
+
+    ProviderStore().save(
+        ProviderSpec(
+            name="workbuddy",
+            base_url="https://api.example.com/v1",
+            api_key="sk-test",
+            default_model="deepseek-v4.1-flash",
+        )
+    )
+    add_model_to_catalog(
+        "workbuddy",
+        "custom-vision-sg",
+        modalities=["text", "image"],
+    )
+
+    adapter = PiAdapter()
+    adapter.apply(
+        MergedProviderSpec(
+            name="workbuddy",
+            base_url="https://api.example.com/v1",
+            api_key="sk-test",
+            protocol="openai",
+            model="deepseek-v4.1-flash",
+        )
+    )
+
+    models_data = json.loads(adapter.models_path.read_text(encoding="utf-8"))
+    by_id = {m["id"]: m for m in models_data["providers"]["workbuddy"]["models"]}
+    assert by_id["deepseek-v4.1-flash"]["input"] == ["text", "image"]
+    assert by_id["custom-vision-sg"]["input"] == ["text", "image"]
+
+    # refresh_catalog preserves vision modalities as well
+    assert adapter.refresh_catalog("workbuddy") is True
+    refreshed = json.loads(adapter.models_path.read_text(encoding="utf-8"))
+    ref_by_id = {m["id"]: m for m in refreshed["providers"]["workbuddy"]["models"]}
+    assert ref_by_id["deepseek-v4.1-flash"]["input"] == ["text", "image"]
+    assert ref_by_id["custom-vision-sg"]["input"] == ["text", "image"]
+
+
+def test_opencode_model_modalities_and_attachment(tmp_path: Path) -> None:
+    from lib.xpx.adapters.opencode import _build_opencode_model_entry
+    from lib.xpx.store.catalog_store import ModelMetadata
+
+    vision_entry = _build_opencode_model_entry(
+        ModelMetadata(
+            id="deepseek-v4.1-flash",
+            display_name="DeepSeek V4.1 Flash",
+            input_modalities=["text", "image"],
+        )
+    )
+    assert vision_entry["modalities"] == {
+        "input": ["text", "image"],
+        "output": ["text"],
+    }
+    assert vision_entry["attachment"] is True
+
+    text_entry = _build_opencode_model_entry(
+        ModelMetadata(
+            id="deepseek-v4-flash",
+            display_name="DeepSeek V4 Flash",
+            input_modalities=["text"],
+        )
+    )
+    assert text_entry["modalities"] == {"input": ["text"], "output": ["text"]}
+    assert text_entry["attachment"] is False
+
+    multimodal_entry = _build_opencode_model_entry(
+        ModelMetadata(
+            id="gemini-4-argon",
+            display_name="Gemini 4 Argon",
+            input_modalities=["audio", "image", "text", "video", "unknown"],
+        )
+    )
+    assert multimodal_entry["modalities"] == {
+        "input": ["text", "audio", "image", "video"],
+        "output": ["text"],
+    }
+    assert multimodal_entry["attachment"] is True
+
+    cfg_dir = tmp_path / "config" / "opencode"
+    data_dir = tmp_path / "data" / "opencode"
+    adapter = OpenCodeAdapter(config_dir=cfg_dir, data_dir=data_dir)
+    adapter.apply(
+        MergedProviderSpec(
+            name="cistern",
+            base_url="https://api.example.com/v1",
+            api_key="sk-test",
+            protocol="openai",
+            model="deepseek-v4.1-flash",
+        )
+    )
+
+    cfg_data = json.loads((cfg_dir / "opencode.json").read_text(encoding="utf-8"))
+    model_cfg = cfg_data["provider"]["cistern"]["models"]["deepseek-v4.1-flash"]
+    assert model_cfg["modalities"] == {
+        "input": ["text", "image"],
+        "output": ["text"],
+    }
+    assert model_cfg["attachment"] is True
+
+    models_json = json.loads((cfg_dir / "models.json").read_text(encoding="utf-8"))
+    by_id = {m["id"]: m for m in models_json["models"]}
+    assert by_id["deepseek-v4.1-flash"]["modalities"] == {
+        "input": ["text", "image"],
+        "output": ["text"],
+    }
+    assert by_id["deepseek-v4.1-flash"]["attachment"] is True
+
+    assert adapter.refresh_catalog("cistern") is True
+    refreshed_models = json.loads((cfg_dir / "models.json").read_text(encoding="utf-8"))
+    ref_by_id = {m["id"]: m for m in refreshed_models["models"]}
+    assert ref_by_id["deepseek-v4.1-flash"]["attachment"] is True

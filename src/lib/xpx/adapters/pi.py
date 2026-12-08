@@ -14,9 +14,16 @@ from lib.xpx.adapters.base import (
     MergedProviderSpec,
     TargetAdapter,
     TargetStatus,
+    normalize_input_modalities,
     run_probe_command,
 )
 from lib.xpx.store.catalog_store import ModelMetadata
+
+PI_INPUT_MODALITIES: tuple[str, ...] = ("text", "image")
+
+
+def _normalize_pi_input_modalities(modalities: list[str] | None) -> list[str]:
+    return normalize_input_modalities(modalities, PI_INPUT_MODALITIES)
 
 
 def get_pi_config_file() -> Path:
@@ -77,6 +84,7 @@ def _build_pi_model_entry(
     entry: dict[str, Any] = {
         "id": meta.id,
         "reasoning": has_reasoning,
+        "input": _normalize_pi_input_modalities(meta.input_modalities),
         "contextWindow": meta.context_window or 128000,
     }
     if meta.max_output_tokens:

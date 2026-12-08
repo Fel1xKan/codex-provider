@@ -487,3 +487,184 @@ def test_catalog_variant_display_name_is_distinct() -> None:
     # :free is a catalog variant, so it inherits the base metadata but keeps
     # its own identity instead of collapsing into the paid entry.
     assert free.context_window == paid.context_window
+
+
+def test_refresh_shared_catalog_prefers_newer_cache_and_falls_back(
+    xpx_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lib.common import model_catalog as common_catalog
+    from lib.xpx.models.catalog import (
+        clear_shared_catalog_cache,
+        get_shared_catalog_cache_path,
+        load_shared_catalog_data,
+        refresh_shared_catalog,
+    )
+
+    common_catalog._MEMORY_CACHE.clear()
+    common_catalog._REMOTE_CACHE.clear()
+    clear_shared_catalog_cache()
+
+    remote_payload = {
+        "schema_version": 1,
+        "catalog_version": "2099-01-01",
+        "models": {
+            "deepseek-v4.1-flash": {
+                "display_name": "DeepSeek V4.1 Flash",
+                "context_window": 1048576,
+                "max_output_tokens": 943718,
+                "input_modalities": ["text", "image"],
+                "reasoning_levels": ["low", "high", "max"],
+                "reasoning_default": "high",
+            },
+            "future-vision-model": {
+                "display_name": "Future Vision Model",
+                "context_window": 262144,
+                "max_output_tokens": 32768,
+                "input_modalities": ["text", "image"],
+                "reasoning_levels": ["low", "high"],
+                "reasoning_default": "high",
+            },
+        },
+        "aliases": {},
+    }
+
+    def mock_catalog_urlopen(
+        req: urllib.request.Request, timeout: int = 10
+    ) -> MockResponse:
+        return MockResponse(remote_payload)
+
+    monkeypatch.setattr(urllib.request, "urlopen", mock_catalog_urlopen)
+
+    assert refresh_shared_catalog() is True
+    assert get_shared_catalog_cache_path().is_file()
+
+    loaded = load_shared_catalog_data()
+    assert loaded.get("catalog_version") == "2099-01-01"
+    assert "future-vision-model" in loaded["models"]
+    meta = enrich_model_metadata("future-vision-model")
+    assert meta.input_modalities == ["text", "image"]
+
+    # Older cached version must not override newer builtin catalog
+    common_catalog._MEMORY_CACHE.clear()
+    common_catalog._REMOTE_CACHE.clear()
+    clear_shared_catalog_cache()
+    stale_cache = dict(remote_payload)
+    stale_cache["catalog_version"] = "2000-01-01"
+    get_shared_catalog_cache_path().write_text(
+        json.dumps(stale_cache), encoding="utf-8"
+    )
+    loaded_fallback = load_shared_catalog_data()
+    assert "future-vision-model" not in loaded_fallback["models"]
+
+    # Offline error during refresh_shared_catalog must not raise;
+    # falls back to existing cache if present, or False when no cache exists.
+    def failing_urlopen(req: urllib.request.Request, timeout: int = 10) -> MockResponse:
+        raise urllib.error.URLError("offline")
+
+    monkeypatch.setattr(urllib.request, "urlopen", failing_urlopen)
+    common_catalog._MEMORY_CACHE.clear()
+    common_catalog._REMOTE_CACHE.clear()
+    assert refresh_shared_catalog() is True
+
+    get_shared_catalog_cache_path().unlink()
+    common_catalog._MEMORY_CACHE.clear()
+    common_catalog._REMOTE_CACHE.clear()
+    assert refresh_shared_catalog() is False
+
+
+def test_enrich_upgrades_stale_text_only_modality(xpx_env: Path) -> None:
+    from lib.xpx.store.catalog_store import ModelMetadata
+
+    stale = ModelMetadata(
+        id="deepseek-v4.1-flash",
+        display_name="DeepSeek: DeepSeek V4.1 Flash",
+        context_window=1048576,
+        max_output_tokens=943718,
+        supported_reasoning_levels=["low", "high", "max"],
+        default_reasoning_level="high",
+        input_modalities=["text"],
+    )
+    upgraded = enrich_model_metadata("deepseek-v4.1-flash", existing=stale)
+    assert upgraded.input_modalities == ["text", "image"]
+
+
+def test_update_model_catalog_merges_vision_modalities(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib.util
+
+    script_path = (
+        Path(__file__).resolve().parents[1] / "scripts" / "update_model_catalog.py"
+    )
+    spec = importlib.util.spec_from_file_location("update_model_catalog", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    today_ts = int(
+        __import__("datetime").datetime.now(__import__("datetime").UTC).timestamp()
+    )
+    catalog_file = tmp_path / "model-catalog.json"
+    catalog_file.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "catalog_version": "2026-01-01",
+                "models": {
+                    "deepseek-v4.1-flash": {
+                        "display_name": "DeepSeek V4.1 Flash",
+                        "context_window": 1048576,
+                        "max_output_tokens": 943718,
+                        "input_modalities": ["text"],
+                        "vendor": "deepseek",
+                        "reasoning_levels": ["low", "high", "max"],
+                        "reasoning_default": "high",
+                        "release_date": "2026-10-01",
+                    }
+                },
+                "aliases": {},
+                "sources": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    openrouter_payload = {
+        "data": [
+            {
+                "id": "deepseek/deepseek-v4.1-flash",
+                "name": "DeepSeek V4.1 Flash",
+                "created": today_ts,
+                "context_length": 1048576,
+                "top_provider": {"max_completion_tokens": 943718},
+                "architecture": {"input_modalities": ["text", "image", "file"]},
+            },
+            {
+                "id": "openai/gpt-new-vision",
+                "name": "GPT New Vision",
+                "created": today_ts,
+                "context_length": 200000,
+                "top_provider": {"max_completion_tokens": 32768},
+                "architecture": {"input_modalities": ["text"]},
+            },
+        ]
+    }
+    litellm_payload = {
+        "openai/gpt-new-vision": {
+            "max_input_tokens": 200000,
+            "max_output_tokens": 32768,
+            "supports_vision": True,
+        }
+    }
+
+    def fake_fetch(url: str, timeout: int = 15) -> Any:
+        if "openrouter" in url:
+            return openrouter_payload
+        return litellm_payload
+
+    monkeypatch.setattr(mod, "fetch_json", fake_fetch)
+
+    result = mod.update_catalog(cutoff_days=3650, catalog_path=catalog_file)
+    models = result["models"]
+    assert models["deepseek-v4.1-flash"]["input_modalities"] == ["text", "image"]
+    assert models["gpt-new-vision"]["input_modalities"] == ["text", "image"]

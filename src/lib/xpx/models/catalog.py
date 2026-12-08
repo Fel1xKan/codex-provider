@@ -6,12 +6,26 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from lib.common.common_store import ensure_private_dir
 from lib.common.errors import SwitchError
+from lib.common.model_catalog import load_model_catalog
 from lib.xpx.store import get_xpx_home
 from lib.xpx.store.catalog_store import CatalogStore, ModelMetadata, ProviderCatalog
 from lib.xpx.store.provider_store import ProviderStore
 
-_LOCAL_CATALOG_CACHE: dict[str, Any] | None = None
+SHARED_CATALOG_CACHE_FILENAME = "shared_model_catalog.json"
+_LOCAL_CATALOG_CACHE: tuple[tuple[str, int | None], dict[str, Any]] | None = None
+
+
+def get_shared_catalog_cache_path() -> Path:
+    """Return path to the locally cached remote model catalog."""
+    return get_xpx_home() / SHARED_CATALOG_CACHE_FILENAME
+
+
+def clear_shared_catalog_cache() -> None:
+    """Reset the in-memory shared catalog cache."""
+    global _LOCAL_CATALOG_CACHE
+    _LOCAL_CATALOG_CACHE = None
 
 
 def find_builtin_catalog_file() -> Path | None:
@@ -28,30 +42,68 @@ def find_builtin_catalog_file() -> Path | None:
         return cand
 
     # 3. Cache under ~/.xpx/
-    cand = get_xpx_home() / "shared_model_catalog.json"
+    cand = get_shared_catalog_cache_path()
     if cand.is_file():
         return cand
 
     return None
 
 
+def _read_catalog_json(path: Path | None) -> dict[str, Any] | None:
+    if path is None or not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return raw
+    except Exception:
+        pass
+    return None
+
+
+def refresh_shared_catalog() -> bool:
+    """Fetch the remote shared model catalog to ~/.xpx/shared_model_catalog.json.
+
+    Returns True when a non-empty catalog was loaded (from remote or cache);
+    errors are swallowed so offline syncs can fall back to builtin metadata.
+    """
+    cache_path = get_shared_catalog_cache_path()
+    try:
+        ensure_private_dir(cache_path.parent)
+        result = load_model_catalog(cache_path)
+    except Exception:
+        clear_shared_catalog_cache()
+        return False
+    clear_shared_catalog_cache()
+    return bool(result.entries)
+
+
 def load_shared_catalog_data() -> dict[str, Any]:
     global _LOCAL_CATALOG_CACHE
-    if _LOCAL_CATALOG_CACHE is not None:
-        return _LOCAL_CATALOG_CACHE
+    cache_path = get_shared_catalog_cache_path()
+    try:
+        cache_mtime = cache_path.stat().st_mtime_ns if cache_path.is_file() else None
+    except OSError:
+        cache_mtime = None
+    cache_key = (str(cache_path), cache_mtime)
+    if _LOCAL_CATALOG_CACHE is not None and _LOCAL_CATALOG_CACHE[0] == cache_key:
+        return _LOCAL_CATALOG_CACHE[1]
 
-    path = find_builtin_catalog_file()
-    if path and path.is_file():
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                _LOCAL_CATALOG_CACHE = raw
-                return raw
-        except Exception:
-            pass
+    builtin = _read_catalog_json(find_builtin_catalog_file())
+    cached = _read_catalog_json(cache_path)
 
-    _LOCAL_CATALOG_CACHE = {"models": {}, "aliases": {}}
-    return _LOCAL_CATALOG_CACHE
+    selected: dict[str, Any] | None = None
+    if cached and isinstance(cached.get("models"), dict) and cached["models"]:
+        cached_ver = str(cached.get("catalog_version") or "")
+        builtin_ver = str(builtin.get("catalog_version") or "") if builtin else ""
+        if builtin is None or not builtin.get("models") or cached_ver >= builtin_ver:
+            selected = cached
+
+    if selected is None:
+        selected = builtin if builtin is not None else {"models": {}, "aliases": {}}
+
+    _LOCAL_CATALOG_CACHE = (cache_key, selected)
+    return selected
 
 
 DEFAULT_CONTEXT_WINDOW = 128000
@@ -405,6 +457,12 @@ def enrich_model_metadata(
     display_name = _qualify_display_name(model_id, display_name)
 
     if existing and not force_reset and not is_placeholder_metadata(existing):
+        existing_mods = list(existing.input_modalities or [])
+        resolved_mods = (
+            modalities
+            if existing_mods in ([], ["text"]) and any(m != "text" for m in modalities)
+            else (existing_mods or modalities)
+        )
         return ModelMetadata(
             id=model_id,
             display_name=existing.display_name or display_name,
@@ -414,7 +472,7 @@ def enrich_model_metadata(
             default_reasoning_level=(
                 existing.default_reasoning_level or default_effort
             ),
-            input_modalities=existing.input_modalities or modalities,
+            input_modalities=resolved_mods,
         )
 
     return ModelMetadata(
@@ -514,7 +572,9 @@ def get_consolidated_provider_models(
 
     if catalog and catalog.models:
         for mid, m_meta in catalog.models.items():
-            if not m_meta.supported_reasoning_levels:
+            if not m_meta.supported_reasoning_levels or list(
+                m_meta.input_modalities or []
+            ) in ([], ["text"]):
                 models_map[mid] = enrich_model_metadata(mid, existing=m_meta)
             else:
                 models_map[mid] = m_meta
@@ -531,7 +591,9 @@ def get_consolidated_provider_models(
             return None
         if clean not in models_map:
             models_map[clean] = enrich_model_metadata(clean)
-        elif not models_map[clean].supported_reasoning_levels:
+        elif not models_map[clean].supported_reasoning_levels or list(
+            models_map[clean].input_modalities or []
+        ) in ([], ["text"]):
             models_map[clean] = enrich_model_metadata(clean, existing=models_map[clean])
         return clean
 

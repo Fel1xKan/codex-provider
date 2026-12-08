@@ -19,6 +19,7 @@ from lib.xpx.adapters.base import (
     TargetAdapter,
     TargetStatus,
     count_active_cli_instances,
+    normalize_input_modalities,
     run_probe_command,
 )
 from lib.xpx.models.catalog import get_consolidated_provider_models
@@ -34,6 +35,36 @@ CONFIG_NAMES = (
 )
 
 DEFAULT_OPENCODE_VARIANT_NAMES = ("low", "medium", "high", "xhigh", "max")
+OPENCODE_INPUT_MODALITIES: tuple[str, ...] = ("text", "audio", "image", "video", "pdf")
+
+
+def _build_models_catalog_payload(
+    provider_name: str,
+    opencode_models: dict[str, dict[str, Any]],
+) -> bytes:
+    models_catalog = [
+        {
+            "id": mid,
+            "name": entry.get("name", mid),
+            **({"limit": entry["limit"]} if "limit" in entry else {}),
+            **({"variants": entry["variants"]} if "variants" in entry else {}),
+            **({"modalities": entry["modalities"]} if "modalities" in entry else {}),
+            **({"attachment": entry["attachment"]} if "attachment" in entry else {}),
+        }
+        for mid, entry in opencode_models.items()
+    ]
+    return (
+        json.dumps(
+            {"provider": provider_name, "models": models_catalog},
+            indent=2,
+            ensure_ascii=False,
+        )
+        + "\n"
+    ).encode("utf-8")
+
+
+def _normalize_opencode_input_modalities(modalities: list[str] | None) -> list[str]:
+    return normalize_input_modalities(modalities, OPENCODE_INPUT_MODALITIES)
 
 
 def _build_opencode_model_entry(
@@ -76,6 +107,26 @@ def _build_opencode_model_entry(
                 name: {"reasoningEffort": name}
                 for name in DEFAULT_OPENCODE_VARIANT_NAMES
             }
+
+    input_mods = _normalize_opencode_input_modalities(meta.input_modalities)
+    raw_modalities = entry.get("modalities")
+    existing_output = (
+        list(raw_modalities.get("output"))
+        if isinstance(raw_modalities, dict)
+        and isinstance(raw_modalities.get("output"), list)
+        and raw_modalities.get("output")
+        else ["text"]
+    )
+    valid_output = [
+        str(m).strip().lower()
+        for m in existing_output
+        if isinstance(m, str) and m.strip().lower() in OPENCODE_INPUT_MODALITIES
+    ] or ["text"]
+    entry["modalities"] = {
+        "input": input_mods,
+        "output": valid_output,
+    }
+    entry["attachment"] = any(m != "text" for m in input_mods)
 
     return entry
 
@@ -289,24 +340,10 @@ class OpenCodeAdapter(TargetAdapter):
                 (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
             )
 
-            models_catalog = [
-                {
-                    "id": mid,
-                    "name": entry.get("name", mid),
-                    **({"limit": entry["limit"]} if "limit" in entry else {}),
-                    **({"variants": entry["variants"]} if "variants" in entry else {}),
-                }
-                for mid, entry in opencode_models.items()
-            ]
-            models_payload = (
-                json.dumps(
-                    {"provider": active_provider, "models": models_catalog},
-                    indent=2,
-                    ensure_ascii=False,
-                )
-                + "\n"
-            ).encode("utf-8")
-            atomic_write_bytes(self.models_path, models_payload)
+            atomic_write_bytes(
+                self.models_path,
+                _build_models_catalog_payload(active_provider, opencode_models),
+            )
             return True
         except Exception:
             return False
@@ -373,24 +410,10 @@ class OpenCodeAdapter(TargetAdapter):
         )
 
         # Emit models.json in OpenCode config dir as well
-        models_catalog = [
-            {
-                "id": mid,
-                "name": entry.get("name", mid),
-                **({"limit": entry["limit"]} if "limit" in entry else {}),
-                **({"variants": entry["variants"]} if "variants" in entry else {}),
-            }
-            for mid, entry in opencode_models.items()
-        ]
-        models_payload = (
-            json.dumps(
-                {"provider": spec.name, "models": models_catalog},
-                indent=2,
-                ensure_ascii=False,
-            )
-            + "\n"
-        ).encode("utf-8")
-        atomic_write_bytes(self.models_path, models_payload)
+        atomic_write_bytes(
+            self.models_path,
+            _build_models_catalog_payload(spec.name, opencode_models),
+        )
 
         # Also write auth if data dir exists or needs auth.json
         if self.data_dir_path.is_dir() or spec.api_key:

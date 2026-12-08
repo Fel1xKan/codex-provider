@@ -48,6 +48,24 @@ def fetch_json(url: str, timeout: int = 15) -> Any:
         return json.load(resp)
 
 
+def _normalize_input_modalities(modalities: list[Any]) -> list[str]:
+    """Deduplicate input modalities, drop 'file', and ensure 'text' comes first."""
+    cleaned: list[str] = []
+    for mod in modalities:
+        if not isinstance(mod, str):
+            continue
+        norm = mod.strip().lower()
+        if not norm or norm == "file" or norm in cleaned:
+            continue
+        cleaned.append(norm)
+    if "text" not in cleaned:
+        cleaned.insert(0, "text")
+    elif cleaned[0] != "text":
+        cleaned.remove("text")
+        cleaned.insert(0, "text")
+    return cleaned
+
+
 def normalize_clean_id(raw_id: str) -> str:
     clean = raw_id.strip()
     if "/" in clean:
@@ -463,18 +481,21 @@ def update_catalog(
         max_out = int(m.get("top_provider", {}).get("max_completion_tokens") or 8192)
 
         # LiteLLM enrichment if available
-        if raw_id in litellm_data:
-            lt = litellm_data[raw_id]
-            if lt.get("max_input_tokens"):
-                ctx = max(ctx, int(lt["max_input_tokens"]))
-            if lt.get("max_output_tokens"):
-                max_out = max(max_out, int(lt["max_output_tokens"]))
+        lt_entry = litellm_data.get(raw_id) or litellm_data.get(clean_id)
+        if isinstance(lt_entry, dict):
+            if lt_entry.get("max_input_tokens"):
+                ctx = max(ctx, int(lt_entry["max_input_tokens"]))
+            if lt_entry.get("max_output_tokens"):
+                max_out = max(max_out, int(lt_entry["max_output_tokens"]))
 
-        input_mods = list(m.get("architecture", {}).get("input_modalities") or ["text"])
-        if "file" in input_mods:
-            input_mods.remove("file")
-        if not input_mods:
-            input_mods = ["text"]
+        raw_mods = list(m.get("architecture", {}).get("input_modalities") or ["text"])
+        if (
+            isinstance(lt_entry, dict)
+            and lt_entry.get("supports_vision") is True
+            and "image" not in raw_mods
+        ):
+            raw_mods.append("image")
+        input_mods = _normalize_input_modalities(raw_mods)
 
         ladder, def_eff = infer_reasoning(clean_id, vendor, m.get("reasoning"))
 
@@ -497,6 +518,9 @@ def update_catalog(
             curr = existing_models[clean_id]
             curr["context_window"] = max(curr.get("context_window", 0), ctx)
             curr["max_output_tokens"] = max(curr.get("max_output_tokens", 0), max_out)
+            curr["input_modalities"] = _normalize_input_modalities(
+                list(curr.get("input_modalities") or []) + input_mods
+            )
             curr["release_date"] = rel_date
             updated_count += 1
 

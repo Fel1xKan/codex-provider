@@ -102,14 +102,17 @@ def run_models_list(args: Any) -> int:
             )
             return 0
 
-        header = f"{'MODEL ID':<35} {'EFFORT':<25} {'CONTEXT':<10}"
+        header = f"{'MODEL ID':<35} {'EFFORT':<25} {'CONTEXT':<10} {'INPUT':<18}"
         print(f"Models for '{provider}':")
         print(header)
         print("-" * len(header))
         for mid in sorted(cat.models.keys()):
             meta = cat.models[mid]
             levels = ", ".join(meta.supported_reasoning_levels) or "-"
-            print(f"{meta.id:<35} {levels:<25} {meta.context_window:<10}")
+            modalities = ", ".join(meta.input_modalities or ["text"])
+            print(
+                f"{meta.id:<35} {levels:<25} {meta.context_window:<10} {modalities:<18}"
+            )
         return 0
 
     # All providers
