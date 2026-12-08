@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -20,6 +21,8 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home.mkdir()
     xpx_home = home / ".xpx"
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setattr(Path, "home", lambda: home)
     monkeypatch.setenv("XPX_HOME", str(xpx_home))
     monkeypatch.delenv("AGY_CLI_DIR", raising=False)
     monkeypatch.delenv("AGY_HOME", raising=False)
@@ -177,6 +180,9 @@ def test_run_agy_ephemeral_and_share_session(
         captured["mcp_exists"] = (
             tmp_home / ".gemini/antigravity-cli/mcp.json"
         ).is_file()
+        captured["conv_exists"] = (
+            tmp_home / ".gemini/antigravity-cli/conversations"
+        ).exists()
         captured["conv_is_symlink"] = (
             tmp_home / ".gemini/antigravity-cli/conversations"
         ).is_symlink()
@@ -198,7 +204,7 @@ def test_run_agy_ephemeral_and_share_session(
     assert captured["token"]["access_token"] == "tok-b"
     assert captured["gitconfig_exists"] is True
     assert captured["mcp_exists"] is True
-    assert captured["conv_is_symlink"] is False
+    assert captured["conv_exists"] is False
     # Temp directory cleaned up, real files untouched
     assert not captured["tmp_home"].exists()
     assert json.loads(
@@ -209,7 +215,9 @@ def test_run_agy_ephemeral_and_share_session(
     # Now with --share-session
     rc_shared = xpx_main(["run", "--share-session", "agy", "--account", "accountB"])
     assert rc_shared == 0
-    assert captured["conv_is_symlink"] is True
+    assert captured["conv_exists"] is True
+    if os.name != "nt":
+        assert captured["conv_is_symlink"] is True
 
 
 def test_run_codex_pi_opencode_claude(
@@ -262,13 +270,17 @@ def test_run_codex_pi_opencode_claude(
         if binary == "codex":
             ch = Path(env["CODEX_HOME"])
             seen["codex_auth"] = json.loads((ch / "auth.json").read_text("utf-8"))
+            seen["codex_rules_exists"] = (ch / "rules").exists()
             seen["codex_rules_link"] = (ch / "rules").is_symlink()
+            seen["codex_sessions_exists"] = (ch / "sessions").exists()
             seen["codex_sessions_link"] = (ch / "sessions").is_symlink()
         elif binary == "pi":
             pa = Path(env["PI_CODING_AGENT_DIR"])
             seen["pi_auth"] = json.loads((pa / "auth.json").read_text("utf-8"))
             seen["pi_models"] = json.loads((pa / "models.json").read_text("utf-8"))
+            seen["pi_ext_exists"] = (pa / "extensions").exists()
             seen["pi_ext_link"] = (pa / "extensions").is_symlink()
+            seen["pi_sessions_exists"] = (pa / "sessions").exists()
             seen["pi_sessions_link"] = (pa / "sessions").is_symlink()
         elif binary == "opencode":
             oc = Path(env["OPENCODE_CONFIG_DIR"])
@@ -287,14 +299,18 @@ def test_run_codex_pi_opencode_claude(
     assert xpx_main(["run", "--wire-api", "chat", "codex", "providerB", "exec"]) == 0
     assert seen["cmd"] == ["codex", "exec"]
     assert seen["codex_auth"]["OPENAI_API_KEY"] == "sk-provider-b-secret-1234"
-    assert seen["codex_rules_link"] is True
-    assert seen["codex_sessions_link"] is False
+    assert seen["codex_rules_exists"] is True
+    assert seen["codex_sessions_exists"] is False
+    if os.name != "nt":
+        assert seen["codex_rules_link"] is True
     assert (
         json.loads((codex_dir / "auth.json").read_text("utf-8"))["OPENAI_API_KEY"]
         == "sk-real-codex"
     )
     assert xpx_main(["run", "--share-session", "codex", "providerB"]) == 0
-    assert seen["codex_sessions_link"] is True
+    assert seen["codex_sessions_exists"] is True
+    if os.name != "nt":
+        assert seen["codex_sessions_link"] is True
 
     # 2. Pi (vision capabilities preserved, isolated vs shared session)
     assert (
@@ -307,10 +323,14 @@ def test_run_codex_pi_opencode_claude(
         m["id"]: m for m in seen["pi_models"]["providers"]["providerB"]["models"]
     }
     assert pi_models["deepseek-v4.1-flash"]["input"] == ["text", "image"]
-    assert seen["pi_ext_link"] is True
-    assert seen["pi_sessions_link"] is False
+    assert seen["pi_ext_exists"] is True
+    assert seen["pi_sessions_exists"] is False
+    if os.name != "nt":
+        assert seen["pi_ext_link"] is True
     assert xpx_main(["run", "--share-session", "pi", "providerB"]) == 0
-    assert seen["pi_sessions_link"] is True
+    assert seen["pi_sessions_exists"] is True
+    if os.name != "nt":
+        assert seen["pi_sessions_link"] is True
 
     # 3. OpenCode (theme preserved, isolated vs shared DB)
     assert xpx_main(["run", "opencode", "providerB", "run", "hi"]) == 0

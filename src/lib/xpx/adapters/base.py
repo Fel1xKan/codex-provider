@@ -226,8 +226,14 @@ def symlink_dir_entries(
         dst = dst_dir / name
         if dst.exists() or dst.is_symlink():
             continue
-        with suppress(OSError):
-            dst.symlink_to(entry)
+        try:
+            dst.symlink_to(entry, target_is_directory=entry.is_dir())
+        except OSError:
+            with suppress(OSError):
+                if entry.is_dir():
+                    shutil.copytree(entry, dst, symlinks=True)
+                elif entry.is_file():
+                    shutil.copy2(entry, dst)
 
 
 class TargetAdapter(ABC):
