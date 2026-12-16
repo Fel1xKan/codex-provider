@@ -9,6 +9,11 @@ workflow moves it to the version being tagged.
 
 ## [Unreleased]
 
+## [2.5.2] - 2026-12-16
+
+- Recognize regional model suffixes (such as `-sg`, `-us`, and `-us-east`) during `xpx models sync` so models like `global:deepseek-v4.1-flash-sg` inherit their base model's context window, reasoning levels, and modalities while staying distinguishable in pickers.
+- Upgrade `xpx models sync --force` to bypass cached catalog data, prune stale models removed by the provider, and reset all model metadata to catalog defaults.
+
 ## [2.5.1] - 2026-12-08
 
 - Restore host library search paths before spawning external agent CLIs from the standalone `xpx` binary so tools like `agy` and their `bash` subshells run cleanly without GLIBC version conflicts.
