@@ -61,16 +61,17 @@ def _read_catalog_json(path: Path | None) -> dict[str, Any] | None:
     return None
 
 
-def refresh_shared_catalog() -> bool:
+def refresh_shared_catalog(force: bool = False) -> bool:
     """Fetch the remote shared model catalog to ~/.xpx/shared_model_catalog.json.
 
     Returns True when a non-empty catalog was loaded (from remote or cache);
     errors are swallowed so offline syncs can fall back to builtin metadata.
+    When force=True, bypasses in-memory caches and re-fetches from remote.
     """
     cache_path = get_shared_catalog_cache_path()
     try:
         ensure_private_dir(cache_path.parent)
-        result = load_model_catalog(cache_path)
+        result = load_model_catalog(cache_path, force=force)
     except Exception:
         clear_shared_catalog_cache()
         return False
@@ -146,6 +147,11 @@ KNOWN_NAMESPACES = frozenset(
         "ap-southeast",
         "ap-northeast",
     }
+)
+
+# Longest suffixes first so `-us-east` matches before `-us`.
+_REGION_SUFFIXES: tuple[str, ...] = tuple(
+    sorted(KNOWN_NAMESPACES, key=len, reverse=True)
 )
 
 # OpenRouter *catalog* variants exist as their own /models entries with their own
@@ -265,6 +271,24 @@ def _split_variant(model_id: str) -> tuple[str, str | None, bool]:
     return base, variant, variant.lower() in CATALOG_VARIANTS
 
 
+def _split_region_suffix(model_id: str) -> tuple[str, str | None]:
+    """Strip an explicit regional routing suffix such as `-sg` or `-us-east`.
+
+    Only allow-listed region tokens are stripped so model family suffixes like
+    `-lite`, `-mini`, or `-preview` are never truncated.
+    """
+    raw = model_id.strip()
+    lower = raw.lower()
+    for region in _REGION_SUFFIXES:
+        suffix = f"-{region}"
+        if lower.endswith(suffix):
+            base = raw[: -len(suffix)].strip()
+            if not base or base.endswith(("/", ":")):
+                return raw, None
+            return base, raw[-len(region) :]
+    return raw, None
+
+
 def candidate_model_ids(
     model_id: str,
     known_ids: set[str] | None = None,
@@ -311,6 +335,11 @@ def candidate_model_ids(
     variant_base, variant, _is_catalog = _split_variant(base)
     if variant is not None:
         _add(variant_base, speculative=True)
+
+    # 5. Trailing regional suffix (`-sg`, `-us-east`, etc.) on the variant-free base.
+    region_base, region = _split_region_suffix(variant_base)
+    if region is not None:
+        _add(region_base, speculative=True)
 
     return candidates
 
@@ -401,8 +430,14 @@ def _model_id_qualifiers(model_id: str) -> list[str]:
         raw = base
 
     base, variant, _is_catalog = _split_variant(raw)
-    if variant is not None and variant.lower() in _KNOWN_VARIANT_TOKENS:
-        qualifiers.append(variant)
+    if variant is not None:
+        if variant.lower() in _KNOWN_VARIANT_TOKENS:
+            qualifiers.append(variant)
+        raw = base
+
+    _base, region = _split_region_suffix(raw)
+    if region is not None and region.lower() not in {q.lower() for q in qualifiers}:
+        qualifiers.append(region)
 
     return qualifiers
 

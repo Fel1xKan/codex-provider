@@ -105,7 +105,10 @@ def sync_provider_models(
     if cat is None:
         cat = ProviderCatalog(provider=provider_name, updated_at="")
 
-    refresh_shared_catalog()
+    refresh_shared_catalog(force=force)
+
+    if force:
+        cat.models = {}
 
     for mid in model_ids:
         existing = cat.models.get(mid)

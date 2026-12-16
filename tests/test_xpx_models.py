@@ -106,6 +106,111 @@ def test_sync_provider_models(xpx_env: Path, monkeypatch: pytest.MonkeyPatch) ->
     assert pv.default_model in {"deepseek-reasoner", "unknown-model"}
 
 
+def test_sync_provider_models_force_refreshes_and_prunes(
+    xpx_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lib.common import model_catalog as common_catalog
+    from lib.xpx.models.catalog import clear_shared_catalog_cache
+    from lib.xpx.store.catalog_store import ModelMetadata
+
+    common_catalog._MEMORY_CACHE.clear()
+    common_catalog._REMOTE_CACHE.clear()
+    clear_shared_catalog_cache()
+
+    pv_store = ProviderStore()
+    pv_store.save(
+        ProviderSpec(
+            name="forcepv",
+            base_url="https://api.force.com/v1",
+            api_key="sk-test",
+            default_model="global:deepseek-v4.1-flash-sg",
+        )
+    )
+
+    cat_store = CatalogStore()
+    from lib.xpx.store.catalog_store import ProviderCatalog
+
+    cat_store.save(
+        ProviderCatalog(
+            provider="forcepv",
+            updated_at="2026-01-01T00:00:00Z",
+            models={
+                "stale-removed-model": ModelMetadata(
+                    id="stale-removed-model",
+                    display_name="Stale Model",
+                    context_window=64000,
+                ),
+                "global:deepseek-v4.1-flash-sg": ModelMetadata(
+                    id="global:deepseek-v4.1-flash-sg",
+                    display_name="Old Custom Name",
+                    context_window=64000,
+                    max_output_tokens=4096,
+                    supported_reasoning_levels=["low"],
+                    default_reasoning_level="low",
+                ),
+            },
+        )
+    )
+
+    # Pre-populate in-memory shared catalog cache with an older entry to verify
+    # force=True bypasses it and re-fetches from remote.
+    stale_shared = common_catalog.CatalogResult(
+        entries={
+            "deepseek-v4.1-flash": {
+                "display_name": "Stale Shared Flash",
+                "context_window": 128000,
+                "max_output_tokens": 8192,
+                "input_modalities": ["text"],
+                "reasoning_levels": [{"effort": "low"}],
+                "reasoning_default": "low",
+            }
+        },
+        aliases={},
+        version="2099-01-01",
+        source="remote",
+    )
+    shared_url = common_catalog._catalog_url()
+    common_catalog._REMOTE_CACHE[shared_url] = stale_shared
+
+    def mock_urlopen(req: urllib.request.Request, timeout: int = 15) -> MockResponse:
+        url = req.full_url
+        if url.endswith("/models"):
+            return MockResponse({"data": [{"id": "global:deepseek-v4.1-flash-sg"}]})
+        return MockResponse(
+            {
+                "schema_version": 1,
+                "catalog_version": "2099-12-31",
+                "models": {
+                    "deepseek-v4.1-flash": {
+                        "display_name": "DeepSeek V4.1 Flash",
+                        "context_window": 1048576,
+                        "max_output_tokens": 943718,
+                        "input_modalities": ["text", "image"],
+                        "reasoning_levels": ["low", "high", "max"],
+                        "reasoning_default": "high",
+                    }
+                },
+                "aliases": {},
+            }
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", mock_urlopen)
+
+    synced = sync_provider_models("forcepv", force=True)
+    assert list(synced.models.keys()) == ["global:deepseek-v4.1-flash-sg"]
+    assert "stale-removed-model" not in synced.models
+
+    meta = synced.models["global:deepseek-v4.1-flash-sg"]
+    assert meta.display_name == "DeepSeek V4.1 Flash [global] [sg]"
+    assert meta.context_window == 1048576
+    assert meta.max_output_tokens == 943718
+    assert meta.input_modalities == ["text", "image"]
+    assert meta.supported_reasoning_levels == ["low", "high", "max"]
+    assert meta.default_reasoning_level == "high"
+    # Existing provider default_model must remain intact
+    assert pv_store.require("forcepv").default_model == "global:deepseek-v4.1-flash-sg"
+
+
 def test_update_model_preference(xpx_env: Path) -> None:
     pv_store = ProviderStore()
     pv_store.save(
@@ -388,6 +493,31 @@ def test_enrich_model_metadata_namespaced_ids() -> None:
     assert unknown.context_window == 128000
 
 
+def test_enrich_model_metadata_region_suffix() -> None:
+    plain = enrich_model_metadata("deepseek-v4.1-flash")
+    sg_meta = enrich_model_metadata("global:deepseek-v4.1-flash-sg")
+    us_meta = enrich_model_metadata("global:deepseek-v4.1-flash-us")
+
+    assert sg_meta.id == "global:deepseek-v4.1-flash-sg"
+    assert sg_meta.context_window == plain.context_window
+    assert sg_meta.max_output_tokens == plain.max_output_tokens
+    assert sg_meta.supported_reasoning_levels == plain.supported_reasoning_levels
+    assert sg_meta.default_reasoning_level == plain.default_reasoning_level
+    assert sg_meta.input_modalities == plain.input_modalities
+    assert sg_meta.display_name == f"{plain.display_name} [global] [sg]"
+    assert us_meta.display_name == f"{plain.display_name} [global] [us]"
+    assert sg_meta.display_name != us_meta.display_name
+
+    # Non-region suffix must not match base model
+    non_region = enrich_model_metadata("deepseek-v4.1-flash-lite")
+    assert non_region.display_name == "deepseek-v4.1-flash-lite"
+    assert non_region.context_window == 128000
+
+    unknown_region = enrich_model_metadata("plain-model-sg")
+    assert unknown_region.display_name == "plain-model-sg"
+    assert unknown_region.context_window == 128000
+
+
 def test_enrich_overrides_placeholder_metadata() -> None:
     from lib.xpx.store.catalog_store import ModelMetadata
 
@@ -433,6 +563,24 @@ def test_candidate_model_ids_shapes() -> None:
     # catalog are filtered out, which is what makes this safe.
     cases = {
         "cn:deepseek-v4-flash": ["cn:deepseek-v4-flash", "deepseek-v4-flash"],
+        "global:deepseek-v4.1-flash-sg": [
+            "global:deepseek-v4.1-flash-sg",
+            "deepseek-v4.1-flash",
+        ],
+        "deepseek-v4.1-flash-us-east": [
+            "deepseek-v4.1-flash-us-east",
+            "deepseek-v4.1-flash",
+        ],
+        "deepseek/deepseek-v4.1-flash-sg": [
+            "deepseek/deepseek-v4.1-flash-sg",
+            "deepseek/deepseek-v4.1-flash",
+        ],
+        "global:deepseek-v4.1-flash-sg:nitro": [
+            "global:deepseek-v4.1-flash-sg:nitro",
+            "deepseek-v4.1-flash",
+        ],
+        "deepseek-v4.1-flash-lite": ["deepseek-v4.1-flash-lite"],
+        "plain-model-sg": ["plain-model-sg"],
         "global:z-ai/glm-5.3": ["global:z-ai/glm-5.3", "z-ai/glm-5.3"],
         "us-east:gpt-5.5": ["us-east:gpt-5.5", "gpt-5.5"],
         # catalog variant: keeps identity, base offered as fallback

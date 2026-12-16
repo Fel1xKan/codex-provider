@@ -181,7 +181,7 @@ xpx set deepseek codex --header x-custom-id=123
 Discover remote models from `{base_url}/models` and enrich them with known context windows, token limits, and reasoning levels from the built-in catalog.
 
 - **Options**:
-  - `--force`: Force overwrite existing custom reasoning levels for all models under this provider.
+  - `--force`: Force refresh the shared catalog cache, rebuild the provider's local cached catalog (pruning stale models), and reset all model metadata to catalog defaults.
 
 ```bash
 xpx models sync deepseek

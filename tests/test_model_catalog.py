@@ -45,6 +45,54 @@ def test_model_catalog_remote_result_is_cached_and_aliases_resolve(
     assert cached_payload["catalog_version"] == "test"
 
 
+def test_model_catalog_force_bypasses_in_memory_and_remote_caches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    catalog._MEMORY_CACHE.clear()
+    catalog._REMOTE_CACHE.clear()
+
+    version_holder = {"ver": "v1", "ctx": 128000}
+
+    def mock_fetch(url: str) -> catalog.CatalogResult:
+        return catalog._parse_catalog(
+            {
+                "schema_version": 1,
+                "catalog_version": version_holder["ver"],
+                "models": {
+                    "gpt-test": {
+                        "display_name": "GPT Test",
+                        "context_window": version_holder["ctx"],
+                        "max_output_tokens": 8192,
+                        "input_modalities": ["text"],
+                    }
+                },
+                "aliases": {},
+            },
+            "GitHub",
+        )
+
+    monkeypatch.setattr(catalog, "_fetch_remote", mock_fetch)
+
+    cache_path = tmp_path / "model-catalog-cache.json"
+    first = catalog.load_model_catalog(cache_path)
+    assert first.version == "v1"
+    assert first.metadata_for("gpt-test")["context_window"] == 128000
+
+    # Without force=True, in-memory cache returns stale v1
+    version_holder["ver"] = "v2"
+    version_holder["ctx"] = 256000
+    cached = catalog.load_model_catalog(cache_path)
+    assert cached.version == "v1"
+    assert cached.metadata_for("gpt-test")["context_window"] == 128000
+
+    # With force=True, both _MEMORY_CACHE and _REMOTE_CACHE are bypassed
+    forced = catalog.load_model_catalog(cache_path, force=True)
+    assert forced.version == "v2"
+    assert forced.metadata_for("gpt-test")["context_window"] == 256000
+    cached_payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert cached_payload["catalog_version"] == "v2"
+
+
 def test_model_catalog_falls_back_to_cache_when_remote_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

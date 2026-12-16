@@ -19,7 +19,10 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     p_mod_sync.add_argument(
         "--force",
         action="store_true",
-        help="Force reset reasoning ladders to catalog default",
+        help=(
+            "Force refresh local cached catalog and reset all model metadata "
+            "to catalog defaults"
+        ),
     )
     p_mod_sync.set_defaults(func=run_models_sync)
 

@@ -245,20 +245,22 @@ _MEMORY_CACHE: dict[tuple[str, str], CatalogResult] = {}
 _REMOTE_CACHE: dict[str, CatalogResult] = {}
 
 
-def load_model_catalog(cache_path: Path) -> CatalogResult:
+def load_model_catalog(cache_path: Path, *, force: bool = False) -> CatalogResult:
     """Load the GitHub catalog, falling back to a previously valid cache.
 
     The catalog is supplemental metadata. Network or cache errors return an
     empty result so provider `/models` synchronization can still proceed.
+    When force=True, bypasses in-memory caches and re-fetches from remote.
     """
 
     url = _catalog_url()
     cache_key = (url, str(cache_path))
-    cached_result = _MEMORY_CACHE.get(cache_key)
-    if cached_result is not None:
-        return cached_result
+    if not force:
+        cached_result = _MEMORY_CACHE.get(cache_key)
+        if cached_result is not None:
+            return cached_result
 
-    remote = _REMOTE_CACHE.get(url)
+    remote = None if force else _REMOTE_CACHE.get(url)
     if remote is None:
         try:
             remote = _fetch_remote(url)
