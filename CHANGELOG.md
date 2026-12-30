@@ -9,6 +9,10 @@ workflow moves it to the version being tagged.
 
 ## [Unreleased]
 
+## [2.5.4] - 2026-12-31
+
+- Sync Antigravity (`agy`) OAuth accounts with macOS Keychain (`gemini/antigravity-unified` and `gemini/antigravity`) and force file-based token storage for isolated `xpx run` and `xpx account login` sessions so account switching works on macOS.
+
 ## [2.5.3] - 2026-12-30
 
 - Publish standalone macOS Intel (`x86_64`) release binaries (`macos-x86_64`) alongside Apple Silicon, Linux, and Windows builds.
