@@ -78,7 +78,7 @@ Do not edit generated files in `build/` or `dist/` manually.
 
 ## Release Process
 
-The package version is defined in `src/lib/common/constants.py`. GitHub Actions builds Linux (x86_64), Windows (x86_64), and macOS (Apple Silicon) binaries and publishes a release when a matching version tag is pushed. The release body comes from `CHANGELOG.md`, and `xpx upgrade` prints it before installing.
+The package version is defined in `src/lib/common/constants.py`. GitHub Actions builds Linux (x86_64), Windows (x86_64), and macOS (Apple Silicon and Intel) binaries and publishes a release when a matching version tag is pushed. The release body comes from `CHANGELOG.md`, and `xpx upgrade` prints it before installing.
 
 Every release entry is short and user-facing: one bullet per new capability, written for someone running the CLI. Bug fixes are not listed. CI fails on a version bump without a matching `CHANGELOG.md` section, and the test suite verifies that the release notes parser extracts notes without truncation.
 
