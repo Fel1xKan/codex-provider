@@ -9,6 +9,10 @@ workflow moves it to the version being tagged.
 
 ## [Unreleased]
 
+## [2.5.5] - 2026-12-31
+
+- Bundle `certifi` CA certificates and configure `SSL_CERT_FILE` automatically at startup when OpenSSL's default trust store is unavailable, fixing `CERTIFICATE_VERIFY_FAILED` errors in standalone macOS binaries during `xpx upgrade` and other HTTPS commands.
+
 ## [2.5.4] - 2026-12-31
 
 - Sync Antigravity (`agy`) OAuth accounts with macOS Keychain (`gemini/antigravity-unified` and `gemini/antigravity`) and force file-based token storage for isolated `xpx run` and `xpx account login` sessions so account switching works on macOS.
