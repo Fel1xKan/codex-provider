@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import base64
 import json
 import os
 import shutil
 import subprocess
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
+from typing import Any
 
 from lib.common.common_store import (
     atomic_write_bytes,
@@ -28,6 +31,114 @@ from lib.xpx.adapters.base import (
     symlink_dir_entries,
 )
 from lib.xpx.store.account_store import AccountSpec
+
+AGY_KEYCHAIN_SERVICE = "gemini"
+AGY_KEYCHAIN_ACCOUNT_UNIFIED = "antigravity-unified"
+AGY_KEYCHAIN_ACCOUNT_LEGACY = "antigravity"
+GO_KEYRING_B64_PREFIX = "go-keyring-base64:"
+AGY_FORCE_FILE_ENV = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
+
+
+def _is_unified_token(token_data: dict[str, Any]) -> bool:
+    return (
+        isinstance(token_data.get("token"), dict)
+        or "auth_method" in token_data
+        or "scope_set" in token_data
+    )
+
+
+def _extract_email_from_token(data: dict[str, Any]) -> str:
+    candidates: list[Any] = [data.get("id_token")]
+    nested = data.get("token")
+    if isinstance(nested, dict):
+        candidates.append(nested.get("id_token"))
+    for id_token in candidates:
+        if isinstance(id_token, str) and id_token:
+            claims = parse_jwt_claims(id_token)
+            if claims:
+                email = claims.get("email", "")
+                if isinstance(email, str) and email:
+                    return email
+    return ""
+
+
+def _encode_go_keyring_secret(payload: bytes) -> str:
+    return GO_KEYRING_B64_PREFIX + base64.b64encode(payload).decode("ascii")
+
+
+def _decode_go_keyring_secret(raw: str) -> str:
+    stripped = raw.strip()
+    if stripped.startswith(GO_KEYRING_B64_PREFIX):
+        encoded = stripped[len(GO_KEYRING_B64_PREFIX) :]
+        return base64.b64decode(encoded).decode("utf-8")
+    return stripped
+
+
+def _macos_keychain_read(service: str, account: str) -> dict[str, Any] | None:
+    if sys.platform != "darwin":
+        return None
+    try:
+        res = subprocess.run(
+            ["security", "find-generic-password", "-s", service, "-a", account, "-w"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            env=sanitize_subprocess_env(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    try:
+        decoded = _decode_go_keyring_secret(res.stdout)
+        data = json.loads(decoded)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _macos_keychain_delete(service: str, account: str) -> None:
+    if sys.platform != "darwin":
+        return
+    with suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(
+            ["security", "delete-generic-password", "-s", service, "-a", account],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            env=sanitize_subprocess_env(),
+        )
+
+
+def _macos_keychain_write(service: str, account: str, payload: bytes) -> bool:
+    if sys.platform != "darwin":
+        return False
+    encoded = _encode_go_keyring_secret(payload)
+    cmd_line = f'add-generic-password -U -s "{service}" -a "{account}" -w "{encoded}"\n'
+    env = sanitize_subprocess_env()
+    try:
+        res = subprocess.run(
+            ["security", "-i"],
+            input=cmd_line,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            env=env,
+        )
+        if res.returncode == 0:
+            return True
+        _macos_keychain_delete(service, account)
+        retry = subprocess.run(
+            ["security", "-i"],
+            input=cmd_line,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            env=env,
+        )
+        return retry.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def get_agy_cli_dir() -> Path:
@@ -66,39 +177,52 @@ class AgyAdapter(TargetAdapter):
     def standalone_token_path(self) -> Path:
         return self.cli_dir_path / "jetski-standalone-oauth-token"
 
+    @property
+    def unified_token_path(self) -> Path:
+        return self.cli_dir_path / "antigravity-oauth-token-unified"
+
+    @property
+    def unified_standalone_token_path(self) -> Path:
+        return self.cli_dir_path / "jetski-standalone-oauth-token-unified"
+
+    def _should_use_macos_keychain(self) -> bool:
+        return (
+            sys.platform == "darwin"
+            and self._cli_dir is None
+            and not os.environ.get("AGY_CLI_DIR")
+            and not os.environ.get("AGY_HOME")
+        )
+
+    def read_active_token(self) -> tuple[dict[str, Any] | None, str]:
+        if self._should_use_macos_keychain():
+            for acct in (AGY_KEYCHAIN_ACCOUNT_UNIFIED, AGY_KEYCHAIN_ACCOUNT_LEGACY):
+                data = _macos_keychain_read(AGY_KEYCHAIN_SERVICE, acct)
+                if data is not None:
+                    return data, f"macOS Keychain ({AGY_KEYCHAIN_SERVICE}/{acct})"
+
+        for path in (
+            self.unified_token_path,
+            self.token_path,
+            self.unified_standalone_token_path,
+            self.standalone_token_path,
+        ):
+            if path.is_file():
+                raw = path.read_text(encoding="utf-8")
+                data = json.loads(raw)
+                if isinstance(data, dict):
+                    return data, str(path)
+                raise ValueError(f"expected JSON object in {path}")
+
+        return None, str(self.token_path)
+
     def detect(self) -> bool:
         return self.cli_dir_path.is_dir() or shutil.which("agy") is not None
 
     def get_status(self) -> TargetStatus:
         ver = self.get_cli_version()
         bin_p = self.get_binary_path()
-        if not self.token_path.is_file():
-            return TargetStatus(
-                installed=self.detect(),
-                active_type="none",
-                active_name="-",
-                config_path=str(self.token_path),
-                cli_version=ver,
-                binary_path=bin_p,
-            )
         try:
-            raw = self.token_path.read_text(encoding="utf-8")
-            data = json.loads(raw)
-            email = ""
-            if isinstance(data, dict):
-                id_token = data.get("id_token")
-                if id_token:
-                    claims = parse_jwt_claims(id_token)
-                    email = claims.get("email", "")
-            return TargetStatus(
-                installed=True,
-                active_type="account",
-                active_name=email or "google-oauth",
-                config_path=str(self.token_path),
-                extra_summary=f"Identity: {email}" if email else "",
-                cli_version=ver,
-                binary_path=bin_p,
-            )
+            data, source = self.read_active_token()
         except Exception as exc:
             return TargetStatus(
                 installed=True,
@@ -108,6 +232,25 @@ class AgyAdapter(TargetAdapter):
                 cli_version=ver,
                 binary_path=bin_p,
             )
+        if data is None:
+            return TargetStatus(
+                installed=self.detect(),
+                active_type="none",
+                active_name="-",
+                config_path=source,
+                cli_version=ver,
+                binary_path=bin_p,
+            )
+        email = _extract_email_from_token(data)
+        return TargetStatus(
+            installed=True,
+            active_type="account",
+            active_name=email or "google-oauth",
+            config_path=source,
+            extra_summary=f"Identity: {email}" if email else "",
+            cli_version=ver,
+            binary_path=bin_p,
+        )
 
     def apply(self, spec: MergedProviderSpec) -> None:
         raise SwitchError(
@@ -120,18 +263,73 @@ class AgyAdapter(TargetAdapter):
         payload = (
             json.dumps(account.token_data, indent=2, ensure_ascii=False) + "\n"
         ).encode("utf-8")
-        atomic_write_bytes(
-            self.token_path,
-            payload,
-            secret=True,
-            mode=SECRET_FILE_MODE,
-        )
-        atomic_write_bytes(
-            self.standalone_token_path,
-            payload,
-            secret=True,
-            mode=SECRET_FILE_MODE,
-        )
+        if _is_unified_token(account.token_data):
+            atomic_write_bytes(
+                self.unified_token_path,
+                payload,
+                secret=True,
+                mode=SECRET_FILE_MODE,
+            )
+            atomic_write_bytes(
+                self.unified_standalone_token_path,
+                payload,
+                secret=True,
+                mode=SECRET_FILE_MODE,
+            )
+            inner = (
+                account.token_data.get("token")
+                if isinstance(account.token_data.get("token"), dict)
+                else account.token_data
+            )
+            legacy_payload = (
+                json.dumps(inner, indent=2, ensure_ascii=False) + "\n"
+            ).encode("utf-8")
+            atomic_write_bytes(
+                self.token_path,
+                legacy_payload,
+                secret=True,
+                mode=SECRET_FILE_MODE,
+            )
+            atomic_write_bytes(
+                self.standalone_token_path,
+                legacy_payload,
+                secret=True,
+                mode=SECRET_FILE_MODE,
+            )
+            if self._should_use_macos_keychain():
+                _macos_keychain_write(
+                    AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT_UNIFIED, payload
+                )
+                _macos_keychain_delete(
+                    AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT_LEGACY
+                )
+        else:
+            atomic_write_bytes(
+                self.token_path,
+                payload,
+                secret=True,
+                mode=SECRET_FILE_MODE,
+            )
+            atomic_write_bytes(
+                self.standalone_token_path,
+                payload,
+                secret=True,
+                mode=SECRET_FILE_MODE,
+            )
+            for stale in (
+                self.unified_token_path,
+                self.unified_standalone_token_path,
+            ):
+                if stale.is_file():
+                    with suppress(OSError):
+                        stale.unlink()
+            if self._should_use_macos_keychain():
+                _macos_keychain_delete(
+                    AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT_UNIFIED
+                )
+                _macos_keychain_write(
+                    AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT_LEGACY, payload
+                )
 
     def clear(self) -> None:
         if self.token_path.is_file():
@@ -139,9 +337,17 @@ class AgyAdapter(TargetAdapter):
                 self.token_path.unlink()
             except OSError as exc:
                 raise SwitchError(f"unable to remove {self.token_path}: {exc}") from exc
-        if self.standalone_token_path.is_file():
-            with suppress(OSError):
-                self.standalone_token_path.unlink()
+        for extra in (
+            self.standalone_token_path,
+            self.unified_token_path,
+            self.unified_standalone_token_path,
+        ):
+            if extra.is_file():
+                with suppress(OSError):
+                    extra.unlink()
+        if self._should_use_macos_keychain():
+            _macos_keychain_delete(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT_UNIFIED)
+            _macos_keychain_delete(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT_LEGACY)
 
     def ping(
         self, prompt: str, timeout: int, spec: MergedProviderSpec | None = None
@@ -238,7 +444,9 @@ class AgyAdapter(TargetAdapter):
             ensure_private_dir(tmp_cli)
             exclude_cli = {
                 "antigravity-oauth-token",
+                "antigravity-oauth-token-unified",
                 "jetski-standalone-oauth-token",
+                "jetski-standalone-oauth-token-unified",
                 "daemon",
                 "cli.log",
             }
@@ -257,6 +465,7 @@ class AgyAdapter(TargetAdapter):
 
             env = dict(os.environ)
             env["HOME"] = str(tmp_home)
+            env[AGY_FORCE_FILE_ENV] = "1"
             env.pop("AGY_CLI_DIR", None)
             env.pop("AGY_HOME", None)
 

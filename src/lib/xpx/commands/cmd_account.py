@@ -5,7 +5,7 @@ import sqlite3
 from typing import Any
 
 from lib.common.errors import SwitchError
-from lib.xpx.adapters.agy import get_agy_cli_dir
+from lib.xpx.adapters.agy import AgyAdapter
 from lib.xpx.adapters.codex import get_codex_home
 from lib.xpx.adapters.cursor import get_cursor_db_path
 from lib.xpx.adapters.registry import get_adapter
@@ -96,13 +96,12 @@ def run_account_snapshot(args: Any) -> int:
             con.close()
 
     if target == "agy":
-        token_file = get_agy_cli_dir() / "antigravity-oauth-token"
-        if not token_file.is_file():
-            raise SwitchError(f"no Antigravity token found at {token_file}")
         try:
-            token_data = json.loads(token_file.read_text(encoding="utf-8"))
+            token_data, source = AgyAdapter().read_active_token()
         except Exception as exc:
-            raise SwitchError(f"unable to read {token_file}: {exc}") from exc
+            raise SwitchError(f"unable to read Antigravity token: {exc}") from exc
+        if token_data is None:
+            raise SwitchError(f"no Antigravity token found at {source}")
         acc = AccountSpec(
             target="agy",
             name=name,

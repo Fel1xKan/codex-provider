@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import base64
 import json
 import os
+import shlex
+import shutil
 import signal
 import sqlite3
+import subprocess
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,8 +18,16 @@ import pytest
 import tomlkit
 import yaml
 
+import lib.xpx.accounts.agy_login as agy_login
 from lib.common.errors import SwitchError
-from lib.xpx.adapters.agy import AgyAdapter
+from lib.xpx.adapters.agy import (
+    AGY_FORCE_FILE_ENV,
+    AGY_KEYCHAIN_ACCOUNT_LEGACY,
+    AGY_KEYCHAIN_ACCOUNT_UNIFIED,
+    AGY_KEYCHAIN_SERVICE,
+    GO_KEYRING_B64_PREFIX,
+    AgyAdapter,
+)
 from lib.xpx.adapters.base import MergedProviderSpec
 from lib.xpx.adapters.claude import ClaudeAdapter
 from lib.xpx.adapters.codex import CodexAdapter
@@ -418,6 +431,173 @@ def test_agy_adapter(tmp_path: Path) -> None:
 
     adapter.clear()
     assert not (cli_dir / "antigravity-oauth-token").exists()
+
+
+def _fake_jwt(email: str) -> str:
+    header = base64.urlsafe_b64encode(b'{"alg":"none"}').rstrip(b"=").decode("ascii")
+    payload = (
+        base64.urlsafe_b64encode(json.dumps({"email": email}).encode("utf-8"))
+        .rstrip(b"=")
+        .decode("ascii")
+    )
+    return f"{header}.{payload}.sig"
+
+
+def test_agy_macos_keychain_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.delenv("AGY_CLI_DIR", raising=False)
+    monkeypatch.delenv("AGY_HOME", raising=False)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+
+    keychain: dict[tuple[str, str], str] = {
+        (AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT_UNIFIED): (
+            GO_KEYRING_B64_PREFIX
+            + base64.b64encode(b'{"token":{"access_token":"old"}}').decode("ascii")
+        )
+    }
+    calls: list[list[str]] = []
+
+    def fake_run(
+        cmd: list[str],
+        *,
+        input: str | None = None,
+        capture_output: bool = False,
+        text: bool = False,
+        timeout: float | None = None,
+        env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        if cmd[:2] == ["security", "find-generic-password"]:
+            svc = cmd[cmd.index("-s") + 1]
+            acct = cmd[cmd.index("-a") + 1]
+            val = keychain.get((svc, acct))
+            if val is None:
+                return subprocess.CompletedProcess(cmd, 44, "", "not found")
+            return subprocess.CompletedProcess(cmd, 0, val + "\n", "")
+        if cmd[:2] == ["security", "delete-generic-password"]:
+            svc = cmd[cmd.index("-s") + 1]
+            acct = cmd[cmd.index("-a") + 1]
+            if (svc, acct) in keychain:
+                keychain.pop((svc, acct))
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return subprocess.CompletedProcess(cmd, 44, "", "not found")
+        if cmd[:2] == ["security", "-i"]:
+            assert input is not None
+            parts = shlex.split(input.strip())
+            svc = parts[parts.index("-s") + 1]
+            acct = parts[parts.index("-a") + 1]
+            secret = parts[parts.index("-w") + 1]
+            keychain[(svc, acct)] = secret
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    adapter = AgyAdapter()
+
+    # 1. Flat token writes legacy keychain item and deletes unified keychain item
+    flat_acc = AccountSpec(
+        target="agy",
+        name="flat",
+        account_type="google-oauth",
+        token_data={
+            "access_token": "tok-flat",
+            "id_token": _fake_jwt("flat@example.com"),
+        },
+    )
+    adapter.apply_account(flat_acc)
+    assert (AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT_UNIFIED) not in keychain
+    raw_legacy = keychain[(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT_LEGACY)]
+    assert raw_legacy.startswith(GO_KEYRING_B64_PREFIX)
+    decoded_legacy = json.loads(
+        base64.b64decode(raw_legacy[len(GO_KEYRING_B64_PREFIX) :]).decode("utf-8")
+    )
+    assert decoded_legacy["access_token"] == "tok-flat"
+
+    # 2. Unified token writes unified keychain item, deletes legacy, writes both files
+    uni_acc = AccountSpec(
+        target="agy",
+        name="unified",
+        account_type="google-oauth",
+        token_data={
+            "token": {
+                "access_token": "tok-uni",
+                "id_token": _fake_jwt("uni@example.com"),
+            },
+            "auth_method": "oauth",
+            "scope_set": "standard",
+        },
+    )
+    adapter.apply_account(uni_acc)
+    assert (AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT_LEGACY) not in keychain
+    assert (AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT_UNIFIED) in keychain
+    assert adapter.unified_token_path.is_file()
+    assert adapter.token_path.is_file()
+    legacy_file_data = json.loads(adapter.token_path.read_text(encoding="utf-8"))
+    assert legacy_file_data["access_token"] == "tok-uni"
+
+    # 3. Status and read_active_token read from macOS Keychain and extract nested email
+    status = adapter.get_status()
+    assert status.active_type == "account"
+    assert status.active_name == "uni@example.com"
+    expected_source = (
+        f"macOS Keychain ({AGY_KEYCHAIN_SERVICE}/{AGY_KEYCHAIN_ACCOUNT_UNIFIED})"
+    )
+    assert status.config_path == expected_source
+
+    # 4. clear() deletes both keychain entries and token files
+    adapter.clear()
+    assert keychain == {}
+    assert not adapter.unified_token_path.exists()
+    assert not adapter.token_path.exists()
+
+    # 5. Explicit cli_dir skips macOS Keychain calls
+    calls.clear()
+    isolated = AgyAdapter(cli_dir=tmp_path / "custom-agy")
+    isolated.apply_account(uni_acc)
+    assert isolated.get_status().active_name == "uni@example.com"
+    isolated.clear()
+    assert [c for c in calls if c[0] == "security"] == []
+
+
+def test_agy_login_forces_file_storage_and_reads_unified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda name: "/usr/local/bin/agy" if name == "agy" else None,
+    )
+
+    captured_env: dict[str, str] = {}
+
+    def fake_run(
+        cmd: list[str],
+        *,
+        env: dict[str, str] | None = None,
+        check: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        assert env is not None
+        captured_env.update(env)
+        cli_dir = Path(env["HOME"]) / ".gemini" / "antigravity-cli"
+        cli_dir.mkdir(parents=True, exist_ok=True)
+        (cli_dir / "antigravity-oauth-token-unified").write_text(
+            json.dumps({"token": {"access_token": "tok-new"}, "auth_method": "oauth"}),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    token = agy_login.login()
+    assert captured_env[AGY_FORCE_FILE_ENV] == "1"
+    assert token["token"]["access_token"] == "tok-new"
 
 
 def test_pi_adapter(tmp_path: Path) -> None:

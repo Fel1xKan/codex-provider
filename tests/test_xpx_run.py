@@ -158,6 +158,9 @@ def test_run_agy_ephemeral_and_share_session(
     (real_cli / "antigravity-oauth-token").write_text(
         json.dumps({"access_token": "tok-a"}), encoding="utf-8"
     )
+    (real_cli / "antigravity-oauth-token-unified").write_text(
+        json.dumps({"token": {"access_token": "stale-unified"}}), encoding="utf-8"
+    )
 
     captured: dict[str, Any] = {}
 
@@ -171,6 +174,10 @@ def test_run_agy_ephemeral_and_share_session(
         tmp_home = Path(env["HOME"])
         captured["cmd"] = list(cmd)
         captured["tmp_home"] = tmp_home
+        captured["force_file_env"] = env.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+        captured["unified_exists"] = (
+            tmp_home / ".gemini/antigravity-cli/antigravity-oauth-token-unified"
+        ).exists()
         captured["token"] = json.loads(
             (tmp_home / ".gemini/antigravity-cli/antigravity-oauth-token").read_text(
                 encoding="utf-8"
@@ -202,6 +209,8 @@ def test_run_agy_ephemeral_and_share_session(
         "--dangerously-skip-permissions",
     ]
     assert captured["token"]["access_token"] == "tok-b"
+    assert captured["force_file_env"] == "1"
+    assert captured["unified_exists"] is False
     assert captured["gitconfig_exists"] is True
     assert captured["mcp_exists"] is True
     assert captured["conv_exists"] is False

@@ -9,6 +9,7 @@ from typing import Any
 
 from lib.common.common_store import sanitize_subprocess_env
 from lib.common.errors import SwitchError
+from lib.xpx.adapters.agy import AGY_FORCE_FILE_ENV
 
 
 def login() -> dict[str, Any]:
@@ -26,6 +27,7 @@ def login() -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="agy_login_") as temp_dir:
         env = sanitize_subprocess_env()
         env["HOME"] = temp_dir
+        env[AGY_FORCE_FILE_ENV] = "1"
 
         print(f"initiating login session via {agy_binary}...")
         try:
@@ -40,20 +42,23 @@ def login() -> dict[str, Any]:
         if proc.returncode != 0:
             raise SwitchError("login session was cancelled or failed")
 
-        token_path = (
-            Path(temp_dir) / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+        cli_dir = Path(temp_dir) / ".gemini" / "antigravity-cli"
+        token_path = next(
+            (
+                cand
+                for cand in (
+                    cli_dir / "antigravity-oauth-token-unified",
+                    cli_dir / "antigravity-oauth-token",
+                    cli_dir / "jetski-standalone-oauth-token-unified",
+                    cli_dir / "jetski-standalone-oauth-token",
+                    Path(temp_dir) / "antigravity-oauth-token",
+                )
+                if cand.exists()
+            ),
+            None,
         )
-        if not token_path.exists():
-            token_path = (
-                Path(temp_dir)
-                / ".gemini"
-                / "antigravity-cli"
-                / "jetski-standalone-oauth-token"
-            )
-        if not token_path.exists():
-            token_path = Path(temp_dir) / "antigravity-oauth-token"
 
-        if not token_path.exists():
+        if token_path is None:
             raise SwitchError("no OAuth token was generated during login session")
 
         try:
