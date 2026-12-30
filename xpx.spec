@@ -16,6 +16,7 @@ a = Analysis(
         ('data/model-catalog.json', 'data'),
     ],
     hiddenimports=[
+        'certifi',
         'yaml',
         'tomlkit',
         'json5',

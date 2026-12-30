@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import enum
 import json
+import os
 import re
 import ssl
 import sys
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -22,6 +24,42 @@ class WireProtocol(enum.Enum):
 MAX_MODEL_COUNT = 5000
 MAX_MODEL_ID_LENGTH = 256
 _UNSAFE_MODEL_ID = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+_SYSTEM_CA_BUNDLES = (
+    "/etc/ssl/cert.pem",
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+)
+
+
+def ensure_ssl_cert_file() -> str | None:
+    """Point OpenSSL at a valid CA bundle when frozen binaries lack one."""
+    if os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR"):
+        return os.environ.get("SSL_CERT_FILE")
+
+    paths = ssl.get_default_verify_paths()
+    if (
+        sys.platform == "win32"
+        or (paths.cafile and Path(paths.cafile).is_file())
+        or (paths.capath and Path(paths.capath).is_dir())
+    ):
+        return paths.cafile
+
+    try:
+        import certifi  # type: ignore[import-not-found]
+
+        ca = certifi.where()
+        if ca and Path(ca).is_file():
+            os.environ["SSL_CERT_FILE"] = ca
+            return ca
+    except ImportError:
+        pass
+
+    for candidate in _SYSTEM_CA_BUNDLES:
+        if Path(candidate).is_file():
+            os.environ["SSL_CERT_FILE"] = candidate
+            return candidate
+
+    return None
 
 
 class ProviderModelList(list[str]):

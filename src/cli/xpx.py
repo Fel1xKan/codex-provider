@@ -5,11 +5,13 @@ import sys
 from collections.abc import Sequence
 
 from lib.common.errors import SwitchError
+from lib.common.network import ensure_ssl_cert_file
 from lib.xpx.parser import build_parser
 from lib.xpx.parsers.run import split_run_argv
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    ensure_ssl_cert_file()
     effective_args = list(argv) if argv is not None else sys.argv[1:]
     agent_args: list[str] = []
     parse_args_list = effective_args

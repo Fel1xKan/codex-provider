@@ -478,6 +478,63 @@ def test_sanitize_subprocess_env(monkeypatch: pytest.MonkeyPatch) -> None:
     assert cleaned_stripped["LD_LIBRARY_PATH"] == "/opt/custom/lib"
     assert "DYLD_LIBRARY_PATH" not in cleaned_stripped
 
+    # 5. Frozen strips SSL_CERT_FILE pointing into _MEIPASS, keeps external certs
+    cleaned_meipass_cert = sanitize_subprocess_env(
+        {"SSL_CERT_FILE": "/tmp/_MEIHw732n/certifi/cacert.pem"}
+    )
+    assert "SSL_CERT_FILE" not in cleaned_meipass_cert
+
+    cleaned_user_cert = sanitize_subprocess_env(
+        {"SSL_CERT_FILE": "/etc/ssl/custom-ca.pem"}
+    )
+    assert cleaned_user_cert["SSL_CERT_FILE"] == "/etc/ssl/custom-ca.pem"
+
+
+def test_ensure_ssl_cert_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import ssl
+    import sys
+    from types import SimpleNamespace
+
+    from lib.common import network
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+
+    # 1. Existing SSL_CERT_FILE / SSL_CERT_DIR is preserved untouched
+    monkeypatch.setenv("SSL_CERT_FILE", "/custom/ca.pem")
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    assert network.ensure_ssl_cert_file() == "/custom/ca.pem"
+
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.setenv("SSL_CERT_DIR", "/custom/certs")
+    assert network.ensure_ssl_cert_file() is None
+    assert "SSL_CERT_FILE" not in os.environ
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+
+    # 2. When default OpenSSL paths are missing, uses certifi.where()
+    fake_ca = tmp_path / "cacert.pem"
+    fake_ca.write_text("CA", encoding="utf-8")
+    monkeypatch.setattr(
+        ssl,
+        "get_default_verify_paths",
+        lambda: SimpleNamespace(cafile=None, capath=None),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "certifi",
+        SimpleNamespace(where=lambda: str(fake_ca)),
+    )
+    assert network.ensure_ssl_cert_file() == str(fake_ca)
+    assert os.environ["SSL_CERT_FILE"] == str(fake_ca)
+
+    # 3. Without certifi, falls back to existing system CA bundle
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.setitem(sys.modules, "certifi", None)
+    sys_ca = tmp_path / "system-cert.pem"
+    sys_ca.write_text("SYS", encoding="utf-8")
+    monkeypatch.setattr(network, "_SYSTEM_CA_BUNDLES", (str(sys_ca),))
+    assert network.ensure_ssl_cert_file() == str(sys_ca)
+    assert os.environ["SSL_CERT_FILE"] == str(sys_ca)
+
 
 def test_run_agy_strips_pyinstaller_ld_library_path(
     isolated_env: Path, monkeypatch: pytest.MonkeyPatch

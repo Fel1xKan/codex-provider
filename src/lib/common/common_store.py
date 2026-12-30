@@ -86,6 +86,11 @@ def sanitize_subprocess_env(
             else:
                 cleaned.pop(var, None)
 
+    if meipass_norm:
+        ssl_cert_file = cleaned.get("SSL_CERT_FILE")
+        if ssl_cert_file and _is_meipass_entry(ssl_cert_file, meipass_norm):
+            cleaned.pop("SSL_CERT_FILE", None)
+
     return cleaned
 
 
