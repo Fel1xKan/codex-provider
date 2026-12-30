@@ -9,6 +9,10 @@ workflow moves it to the version being tagged.
 
 ## [Unreleased]
 
+## [2.5.3] - 2026-12-30
+
+- Publish standalone macOS Intel (`x86_64`) release binaries (`macos-x86_64`) alongside Apple Silicon, Linux, and Windows builds.
+
 ## [2.5.2] - 2026-12-16
 
 - Recognize regional model suffixes (such as `-sg`, `-us`, and `-us-east`) during `xpx models sync` so models like `global:deepseek-v4.1-flash-sg` inherit their base model's context window, reasoning levels, and modalities while staying distinguishable in pickers.
