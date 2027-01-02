@@ -9,6 +9,8 @@ workflow moves it to the version being tagged.
 
 ## [Unreleased]
 
+## [2.5.6] - 2027-01-02
+
 - Fix `xpx apply agy --account` on Windows so the switched account takes effect (sync the active token into Windows Credential Manager) and `xpx run` no longer hangs or copies the user profile.
 
 ## [2.5.5] - 2026-12-31
