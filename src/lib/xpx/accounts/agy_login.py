@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,8 @@ def login() -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="agy_login_") as temp_dir:
         env = sanitize_subprocess_env()
         env["HOME"] = temp_dir
+        if sys.platform == "win32":
+            env["USERPROFILE"] = temp_dir
         env[AGY_FORCE_FILE_ENV] = "1"
 
         print(f"initiating login session via {agy_binary}...")

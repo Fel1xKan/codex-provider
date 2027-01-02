@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -174,15 +175,17 @@ def test_run_agy_ephemeral_and_share_session(
         tmp_home = Path(env["HOME"])
         captured["cmd"] = list(cmd)
         captured["tmp_home"] = tmp_home
+        captured["env"] = dict(env)
         captured["force_file_env"] = env.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
-        captured["unified_exists"] = (
-            tmp_home / ".gemini/antigravity-cli/antigravity-oauth-token-unified"
-        ).exists()
+        cli_dir = tmp_home / ".gemini/antigravity-cli"
         captured["token"] = json.loads(
-            (tmp_home / ".gemini/antigravity-cli/antigravity-oauth-token").read_text(
-                encoding="utf-8"
-            )
+            (cli_dir / "antigravity-oauth-token").read_text(encoding="utf-8")
         )
+        captured["token_files"] = {
+            p.name: json.loads(p.read_text(encoding="utf-8"))
+            for p in cli_dir.glob("*oauth-token*")
+            if p.is_file()
+        }
         captured["gitconfig_exists"] = (tmp_home / ".gitconfig").is_file()
         captured["mcp_exists"] = (
             tmp_home / ".gemini/antigravity-cli/mcp.json"
@@ -208,9 +211,12 @@ def test_run_agy_ephemeral_and_share_session(
         "high",
         "--dangerously-skip-permissions",
     ]
-    assert captured["token"]["access_token"] == "tok-b"
+    assert captured["token"]["token"]["access_token"] == "tok-b"
+    assert captured["token"]["auth_method"] == "consumer"
     assert captured["force_file_env"] == "1"
-    assert captured["unified_exists"] is False
+    assert len(captured["token_files"]) == 4
+    for name, data in captured["token_files"].items():
+        assert data["token"]["access_token"] == "tok-b", name
     assert captured["gitconfig_exists"] is True
     assert captured["mcp_exists"] is True
     assert captured["conv_exists"] is False
@@ -225,8 +231,11 @@ def test_run_agy_ephemeral_and_share_session(
     rc_shared = xpx_main(["run", "--share-session", "agy", "--account", "accountB"])
     assert rc_shared == 0
     assert captured["conv_exists"] is True
+    if sys.platform == "win32":
+        assert captured["env"].get("USERPROFILE") == str(captured["tmp_home"])
     if os.name != "nt":
         assert captured["conv_is_symlink"] is True
+    assert (isolated_env / ".gitconfig").is_file()
 
 
 def test_run_codex_pi_opencode_claude(

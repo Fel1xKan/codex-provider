@@ -37,6 +37,10 @@ AGY_KEYCHAIN_ACCOUNT_UNIFIED = "antigravity-unified"
 AGY_KEYCHAIN_ACCOUNT_LEGACY = "antigravity"
 GO_KEYRING_B64_PREFIX = "go-keyring-base64:"
 AGY_FORCE_FILE_ENV = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
+AGY_KEYRING_USER = "antigravity"
+WINDOWS_CREDENTIAL_TYPE_GENERIC = 1
+WINDOWS_CREDENTIAL_PERSIST_LOCAL_MACHINE = 2
+WINDOWS_KEYRING_TARGET = f"{AGY_KEYCHAIN_SERVICE}:{AGY_KEYCHAIN_ACCOUNT_LEGACY}"
 
 
 def _is_unified_token(token_data: dict[str, Any]) -> bool:
@@ -48,18 +52,161 @@ def _is_unified_token(token_data: dict[str, Any]) -> bool:
 
 
 def _extract_email_from_token(data: dict[str, Any]) -> str:
-    candidates: list[Any] = [data.get("id_token")]
+    candidates: list[Any] = [data.get("id_token_email"), data.get("id_token")]
     nested = data.get("token")
     if isinstance(nested, dict):
         candidates.append(nested.get("id_token"))
     for id_token in candidates:
         if isinstance(id_token, str) and id_token:
+            at_index = id_token.find("@")
+            if at_index != -1 and "." in id_token[at_index:]:
+                return id_token
             claims = parse_jwt_claims(id_token)
             if claims:
                 email = claims.get("email", "")
                 if isinstance(email, str) and email:
                     return email
     return ""
+
+
+def _build_unified_payload(
+    token_data: dict[str, Any], email: str = ""
+) -> dict[str, Any]:
+    if _is_unified_token(token_data):
+        payload = dict(token_data)
+    else:
+        token = {
+            k: v
+            for k, v in token_data.items()
+            if k not in ("auth_method", "id_token", "id_token_email", "scope_set")
+        }
+        payload = {
+            "token": token,
+            "auth_method": str(token_data.get("auth_method") or "consumer"),
+        }
+        if token_data.get("id_token"):
+            payload["id_token"] = token_data["id_token"]
+    if email and not payload.get("id_token_email"):
+        payload["id_token_email"] = email
+    return payload
+
+
+def _windows_keyring_read(service: str, account: str) -> dict[str, Any] | None:
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+    except ImportError:
+        return None
+
+    class _Credential(ctypes.Structure):
+        _fields_ = [
+            ("Flags", wt.DWORD),
+            ("Type", wt.DWORD),
+            ("TargetName", wt.LPWSTR),
+            ("Comment", wt.LPWSTR),
+            ("LastWritten", wt.FILETIME),
+            ("CredentialBlobSize", wt.DWORD),
+            ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)),
+            ("Persist", wt.DWORD),
+            ("AttributeCount", wt.DWORD),
+            ("Attributes", ctypes.c_void_p),
+            ("TargetAlias", wt.LPWSTR),
+            ("UserName", wt.LPWSTR),
+        ]
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    advapi32.CredReadW.argtypes = [
+        wt.LPCWSTR,
+        wt.DWORD,
+        wt.DWORD,
+        ctypes.POINTER(ctypes.POINTER(_Credential)),
+    ]
+    advapi32.CredReadW.restype = wt.BOOL
+    advapi32.CredFree.argtypes = [ctypes.c_void_p]
+    advapi32.CredFree.restype = None
+
+    target = f"{service}:{account}"
+    ptr = ctypes.POINTER(_Credential)()
+    try:
+        ok = advapi32.CredReadW(
+            target,
+            WINDOWS_CREDENTIAL_TYPE_GENERIC,
+            0,
+            ctypes.byref(ptr),
+        )
+    except OSError:
+        return None
+    if not ok or not ptr:
+        return None
+    try:
+        cred = ptr.contents
+        blob = ctypes.string_at(cred.CredentialBlob, cred.CredentialBlobSize)
+        data = json.loads(blob.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, OSError):
+        return None
+    finally:
+        advapi32.CredFree(ptr)
+    return data if isinstance(data, dict) else None
+
+
+def _windows_keyring_write(service: str, account: str, payload: bytes) -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+    except ImportError:
+        return False
+
+    class _Credential(ctypes.Structure):
+        _fields_ = [
+            ("Flags", wt.DWORD),
+            ("Type", wt.DWORD),
+            ("TargetName", wt.LPWSTR),
+            ("Comment", wt.LPWSTR),
+            ("LastWritten", wt.FILETIME),
+            ("CredentialBlobSize", wt.DWORD),
+            ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)),
+            ("Persist", wt.DWORD),
+            ("AttributeCount", wt.DWORD),
+            ("Attributes", ctypes.c_void_p),
+            ("TargetAlias", wt.LPWSTR),
+            ("UserName", wt.LPWSTR),
+        ]
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    advapi32.CredWriteW.argtypes = [ctypes.POINTER(_Credential), wt.DWORD]
+    advapi32.CredWriteW.restype = wt.BOOL
+
+    blob = (ctypes.c_ubyte * len(payload)).from_buffer_copy(payload)
+    cred = _Credential()
+    cred.Type = WINDOWS_CREDENTIAL_TYPE_GENERIC
+    cred.TargetName = f"{service}:{account}"
+    cred.CredentialBlobSize = len(payload)
+    cred.CredentialBlob = ctypes.cast(blob, ctypes.POINTER(ctypes.c_ubyte))
+    cred.Persist = WINDOWS_CREDENTIAL_PERSIST_LOCAL_MACHINE
+    cred.UserName = AGY_KEYRING_USER
+    try:
+        return bool(advapi32.CredWriteW(ctypes.byref(cred), 0))
+    except OSError:
+        return False
+
+
+def _windows_keyring_delete(service: str, account: str) -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+    except ImportError:
+        return
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    advapi32.CredDeleteW.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD]
+    advapi32.CredDeleteW.restype = wt.BOOL
+    with suppress(OSError):
+        advapi32.CredDeleteW(f"{service}:{account}", WINDOWS_CREDENTIAL_TYPE_GENERIC, 0)
 
 
 def _encode_go_keyring_secret(payload: bytes) -> str:
@@ -193,16 +340,31 @@ class AgyAdapter(TargetAdapter):
             and not os.environ.get("AGY_HOME")
         )
 
+    def _should_use_windows_keyring(self) -> bool:
+        return (
+            sys.platform == "win32"
+            and self._cli_dir is None
+            and not os.environ.get("AGY_CLI_DIR")
+            and not os.environ.get("AGY_HOME")
+            and not os.environ.get(AGY_FORCE_FILE_ENV)
+        )
+
     def read_active_token(self) -> tuple[dict[str, Any] | None, str]:
         if self._should_use_macos_keychain():
             for acct in (AGY_KEYCHAIN_ACCOUNT_UNIFIED, AGY_KEYCHAIN_ACCOUNT_LEGACY):
                 data = _macos_keychain_read(AGY_KEYCHAIN_SERVICE, acct)
                 if data is not None:
                     return data, f"macOS Keychain ({AGY_KEYCHAIN_SERVICE}/{acct})"
+        if self._should_use_windows_keyring():
+            data = _windows_keyring_read(
+                AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT_LEGACY
+            )
+            if data is not None:
+                return data, f"Windows Credential Manager ({WINDOWS_KEYRING_TARGET})"
 
         for path in (
-            self.unified_token_path,
             self.token_path,
+            self.unified_token_path,
             self.unified_standalone_token_path,
             self.standalone_token_path,
         ):
@@ -260,76 +422,60 @@ class AgyAdapter(TargetAdapter):
 
     def apply_account(self, account: AccountSpec) -> None:
         ensure_private_dir(self.cli_dir_path)
-        payload = (
-            json.dumps(account.token_data, indent=2, ensure_ascii=False) + "\n"
+        email = _extract_email_from_token(account.token_data) or str(
+            account.metadata.get("email") or ""
+        )
+        is_unified = _is_unified_token(account.token_data)
+        unified_payload = (
+            json.dumps(
+                _build_unified_payload(account.token_data, email),
+                indent=2,
+                ensure_ascii=False,
+            )
+            + "\n"
         ).encode("utf-8")
-        if _is_unified_token(account.token_data):
+        # Current agy releases only accept the unified JSON shape on disk; the
+        # old flat shape fails with `keyringAuth: unknown auth method`.
+        for path in (
+            self.token_path,
+            self.unified_token_path,
+            self.standalone_token_path,
+            self.unified_standalone_token_path,
+        ):
             atomic_write_bytes(
-                self.unified_token_path,
-                payload,
+                path,
+                unified_payload,
                 secret=True,
                 mode=SECRET_FILE_MODE,
             )
-            atomic_write_bytes(
-                self.unified_standalone_token_path,
-                payload,
-                secret=True,
-                mode=SECRET_FILE_MODE,
-            )
-            inner = (
-                account.token_data.get("token")
-                if isinstance(account.token_data.get("token"), dict)
-                else account.token_data
-            )
-            legacy_payload = (
-                json.dumps(inner, indent=2, ensure_ascii=False) + "\n"
-            ).encode("utf-8")
-            atomic_write_bytes(
-                self.token_path,
-                legacy_payload,
-                secret=True,
-                mode=SECRET_FILE_MODE,
-            )
-            atomic_write_bytes(
-                self.standalone_token_path,
-                legacy_payload,
-                secret=True,
-                mode=SECRET_FILE_MODE,
-            )
-            if self._should_use_macos_keychain():
+
+        if self._should_use_macos_keychain():
+            if is_unified:
                 _macos_keychain_write(
-                    AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT_UNIFIED, payload
+                    AGY_KEYCHAIN_SERVICE,
+                    AGY_KEYCHAIN_ACCOUNT_UNIFIED,
+                    unified_payload,
                 )
                 _macos_keychain_delete(
                     AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT_LEGACY
                 )
-        else:
-            atomic_write_bytes(
-                self.token_path,
-                payload,
-                secret=True,
-                mode=SECRET_FILE_MODE,
-            )
-            atomic_write_bytes(
-                self.standalone_token_path,
-                payload,
-                secret=True,
-                mode=SECRET_FILE_MODE,
-            )
-            for stale in (
-                self.unified_token_path,
-                self.unified_standalone_token_path,
-            ):
-                if stale.is_file():
-                    with suppress(OSError):
-                        stale.unlink()
-            if self._should_use_macos_keychain():
+            else:
                 _macos_keychain_delete(
                     AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT_UNIFIED
                 )
                 _macos_keychain_write(
-                    AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT_LEGACY, payload
+                    AGY_KEYCHAIN_SERVICE,
+                    AGY_KEYCHAIN_ACCOUNT_LEGACY,
+                    unified_payload,
                 )
+        elif self._should_use_windows_keyring():
+            # agy on Windows keeps the active token in `gemini:antigravity`
+            # (Credential Manager user `antigravity`). Writing it there is what
+            # actually switches the active account.
+            _windows_keyring_write(
+                AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT_LEGACY, unified_payload
+            )
+            _windows_keyring_delete(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT_UNIFIED)
 
     def clear(self) -> None:
         if self.token_path.is_file():
@@ -348,6 +494,9 @@ class AgyAdapter(TargetAdapter):
         if self._should_use_macos_keychain():
             _macos_keychain_delete(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT_UNIFIED)
             _macos_keychain_delete(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT_LEGACY)
+        elif self._should_use_windows_keyring():
+            _windows_keyring_delete(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT_LEGACY)
+            _windows_keyring_delete(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT_UNIFIED)
 
     def ping(
         self, prompt: str, timeout: int, spec: MergedProviderSpec | None = None
@@ -433,11 +582,16 @@ class AgyAdapter(TargetAdapter):
         real_home = Path.home()
         tmp_home = make_ephemeral_dir("xpx-run-agy-")
         try:
-            symlink_dir_entries(real_home, tmp_home, exclude={".gemini"})
+            symlink_dir_entries(
+                real_home, tmp_home, exclude={".gemini"}, allow_dir_copy=False
+            )
             tmp_gemini = tmp_home / ".gemini"
             ensure_private_dir(tmp_gemini)
             symlink_dir_entries(
-                real_home / ".gemini", tmp_gemini, exclude={"antigravity-cli"}
+                real_home / ".gemini",
+                tmp_gemini,
+                exclude={"antigravity-cli"},
+                allow_dir_copy=False,
             )
 
             tmp_cli = tmp_gemini / "antigravity-cli"
@@ -447,6 +601,7 @@ class AgyAdapter(TargetAdapter):
                 "antigravity-oauth-token-unified",
                 "jetski-standalone-oauth-token",
                 "jetski-standalone-oauth-token-unified",
+                ".unified-session",
                 "daemon",
                 "cli.log",
             }
@@ -465,6 +620,8 @@ class AgyAdapter(TargetAdapter):
 
             env = dict(os.environ)
             env["HOME"] = str(tmp_home)
+            if sys.platform == "win32":
+                env["USERPROFILE"] = str(tmp_home)
             env[AGY_FORCE_FILE_ENV] = "1"
             env.pop("AGY_CLI_DIR", None)
             env.pop("AGY_HOME", None)

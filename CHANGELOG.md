@@ -9,6 +9,8 @@ workflow moves it to the version being tagged.
 
 ## [Unreleased]
 
+- Fix `xpx apply agy --account` on Windows so the switched account takes effect (sync the active token into Windows Credential Manager) and `xpx run` no longer hangs or copies the user profile.
+
 ## [2.5.5] - 2026-12-31
 
 - Bundle `certifi` CA certificates and configure `SSL_CERT_FILE` automatically at startup when OpenSSL's default trust store is unavailable, fixing `CERTIFICATE_VERIFY_FAILED` errors in standalone macOS binaries during `xpx upgrade` and other HTTPS commands.

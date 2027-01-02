@@ -3,7 +3,9 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import stat
 import subprocess
+import sys
 import tempfile
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Sequence
@@ -207,10 +209,85 @@ def make_ephemeral_dir(prefix: str) -> Path:
     return path
 
 
+def _is_windows_directory_junction(path: Path) -> bool:
+    if sys.platform != "win32":
+        return False
+    isjunction = getattr(os.path, "isjunction", None)
+    if callable(isjunction):
+        try:
+            return bool(isjunction(path))
+        except OSError:
+            return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    attrs = getattr(st, "st_file_attributes", 0)
+    return stat.S_ISDIR(st.st_mode) and bool(attrs & reparse)
+
+
+def _remove_tree_without_following_junctions(path: Path) -> None:
+    if path.is_symlink():
+        with suppress(OSError):
+            path.unlink(missing_ok=True)
+        return
+    if _is_windows_directory_junction(path):
+        with suppress(OSError):
+            path.rmdir()
+        return
+    if path.is_dir():
+        try:
+            entries = list(path.iterdir())
+        except OSError:
+            return
+        for entry in entries:
+            _remove_tree_without_following_junctions(entry)
+        with suppress(OSError):
+            path.rmdir()
+        return
+    with suppress(OSError):
+        path.unlink(missing_ok=True)
+
+
 def cleanup_ephemeral_dir(path: Path | None, *, keep: bool = False) -> None:
     """Remove an ephemeral directory unless retention was requested."""
-    if path is not None and not keep:
-        shutil.rmtree(path, ignore_errors=True)
+    if path is None or keep:
+        return
+    if sys.platform == "win32":
+        # Older Python versions may follow directory junctions during rmtree,
+        # which could delete real user data linked into the ephemeral home.
+        _remove_tree_without_following_junctions(path)
+        return
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _create_windows_junction(src: Path, dst: Path) -> bool:
+    """Create a directory junction on Windows without needing symlink rights."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import _winapi
+    except ImportError:
+        return False
+    create_junction = getattr(_winapi, "CreateJunction", None)
+    if create_junction is None:
+        return False
+    try:
+        create_junction(os.path.abspath(src), os.path.abspath(dst))
+    except OSError:
+        return False
+    return True
+
+
+def _is_ancestor_or_same(ancestor: Path, descendant: Path) -> bool:
+    """Return True when descendant is inside (or equal to) ancestor."""
+    try:
+        anc = ancestor.resolve()
+        desc = descendant.resolve()
+    except OSError:
+        return False
+    return desc == anc or desc.is_relative_to(anc)
 
 
 def symlink_dir_entries(
@@ -219,8 +296,14 @@ def symlink_dir_entries(
     *,
     exclude: set[str] | frozenset[str] = frozenset(),
     exclude_prefixes: tuple[str, ...] = (),
+    allow_dir_copy: bool = True,
 ) -> None:
-    """Overlay-symlink entries from src_dir into dst_dir, skipping excluded names."""
+    """Overlay entries from src_dir into dst_dir, skipping excluded names.
+
+    Symlinks are preferred. On Windows, directory junctions and file hard links
+    are used as privilege-free fallbacks, and directory trees are only copied
+    when ``allow_dir_copy`` is true and the copy cannot recurse into itself.
+    """
     if not src_dir.is_dir():
         return
     ensure_private_dir(dst_dir)
@@ -229,16 +312,39 @@ def symlink_dir_entries(
         if name in exclude or any(name.startswith(p) for p in exclude_prefixes):
             continue
         dst = dst_dir / name
-        if dst.exists() or dst.is_symlink():
+        if os.path.lexists(dst):
             continue
         try:
-            dst.symlink_to(entry, target_is_directory=entry.is_dir())
+            is_dir = entry.is_dir()
+        except OSError:
+            # Windows exposes legacy compatibility junctions (such as
+            # "Application Data") that can raise PermissionError on stat.
+            continue
+        try:
+            dst.symlink_to(entry, target_is_directory=is_dir)
+            continue
+        except OSError:
+            pass
+        if is_dir:
+            if _is_ancestor_or_same(entry, dst_dir):
+                continue
+            if _create_windows_junction(entry, dst):
+                continue
+            if allow_dir_copy:
+                with suppress(OSError):
+                    shutil.copytree(entry, dst, symlinks=True)
+            continue
+        try:
+            is_file = entry.is_file()
+        except OSError:
+            is_file = False
+        if not is_file:
+            continue
+        try:
+            os.link(entry, dst)
         except OSError:
             with suppress(OSError):
-                if entry.is_dir():
-                    shutil.copytree(entry, dst, symlinks=True)
-                elif entry.is_file():
-                    shutil.copy2(entry, dst)
+                shutil.copy2(entry, dst)
 
 
 class TargetAdapter(ABC):

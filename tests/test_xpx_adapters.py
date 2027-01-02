@@ -20,6 +20,7 @@ import yaml
 
 import lib.xpx.accounts.agy_login as agy_login
 from lib.common.errors import SwitchError
+from lib.xpx.adapters import agy as agy_adapter_mod
 from lib.xpx.adapters.agy import (
     AGY_FORCE_FILE_ENV,
     AGY_KEYCHAIN_ACCOUNT_LEGACY,
@@ -28,7 +29,11 @@ from lib.xpx.adapters.agy import (
     GO_KEYRING_B64_PREFIX,
     AgyAdapter,
 )
-from lib.xpx.adapters.base import MergedProviderSpec
+from lib.xpx.adapters.base import (
+    MergedProviderSpec,
+    cleanup_ephemeral_dir,
+    symlink_dir_entries,
+)
 from lib.xpx.adapters.claude import ClaudeAdapter
 from lib.xpx.adapters.codex import CodexAdapter
 from lib.xpx.adapters.cursor import CursorAdapter
@@ -419,18 +424,27 @@ def test_agy_adapter(tmp_path: Path) -> None:
         token_data={"access_token": "ya29.secret-token"},
     )
     adapter.apply_account(acc)
-    assert (cli_dir / "antigravity-oauth-token").is_file()
-    token_json = json.loads(
-        (cli_dir / "antigravity-oauth-token").read_text(encoding="utf-8")
-    )
-    assert token_json["access_token"] == "ya29.secret-token"
+    token_file = cli_dir / "antigravity-oauth-token"
+    unified_file = cli_dir / "antigravity-oauth-token-unified"
+    assert token_file.is_file()
+    assert unified_file.is_file()
+    for path in (
+        token_file,
+        unified_file,
+        cli_dir / "jetski-standalone-oauth-token",
+        cli_dir / "jetski-standalone-oauth-token-unified",
+    ):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        assert data["token"]["access_token"] == "ya29.secret-token"
+        assert data["auth_method"] == "consumer"
 
     status = adapter.get_status()
     assert status.installed is True
     assert status.active_type == "account"
 
     adapter.clear()
-    assert not (cli_dir / "antigravity-oauth-token").exists()
+    assert not token_file.exists()
+    assert not unified_file.exists()
 
 
 def _fake_jwt(email: str) -> str:
@@ -501,7 +515,7 @@ def test_agy_macos_keychain_sync(
 
     adapter = AgyAdapter()
 
-    # 1. Flat token writes legacy keychain item and deletes unified keychain item
+    # 1. Flat token is upgraded to unified JSON and stored under legacy item
     flat_acc = AccountSpec(
         target="agy",
         name="flat",
@@ -518,7 +532,9 @@ def test_agy_macos_keychain_sync(
     decoded_legacy = json.loads(
         base64.b64decode(raw_legacy[len(GO_KEYRING_B64_PREFIX) :]).decode("utf-8")
     )
-    assert decoded_legacy["access_token"] == "tok-flat"
+    assert decoded_legacy["token"]["access_token"] == "tok-flat"
+    assert decoded_legacy["auth_method"] == "consumer"
+    assert decoded_legacy["id_token_email"] == "flat@example.com"
 
     # 2. Unified token writes unified keychain item, deletes legacy, writes both files
     uni_acc = AccountSpec(
@@ -539,8 +555,10 @@ def test_agy_macos_keychain_sync(
     assert (AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT_UNIFIED) in keychain
     assert adapter.unified_token_path.is_file()
     assert adapter.token_path.is_file()
-    legacy_file_data = json.loads(adapter.token_path.read_text(encoding="utf-8"))
-    assert legacy_file_data["access_token"] == "tok-uni"
+    token_file_data = json.loads(adapter.token_path.read_text(encoding="utf-8"))
+    assert token_file_data["token"]["access_token"] == "tok-uni"
+    assert token_file_data["id_token_email"] == "uni@example.com"
+    assert token_file_data["auth_method"] == "oauth"
 
     # 3. Status and read_active_token read from macOS Keychain and extract nested email
     status = adapter.get_status()
@@ -564,6 +582,169 @@ def test_agy_macos_keychain_sync(
     assert isolated.get_status().active_name == "uni@example.com"
     isolated.clear()
     assert [c for c in calls if c[0] == "security"] == []
+
+
+def test_agy_windows_keyring_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.delenv("AGY_CLI_DIR", raising=False)
+    monkeypatch.delenv("AGY_HOME", raising=False)
+    monkeypatch.delenv(AGY_FORCE_FILE_ENV, raising=False)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+
+    store: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def fake_read(service: str, account: str) -> dict[str, Any] | None:
+        value = store.get((service, account))
+        return dict(value) if value is not None else None
+
+    def fake_write(service: str, account: str, payload: bytes) -> bool:
+        store[(service, account)] = json.loads(payload.decode("utf-8"))
+        return True
+
+    def fake_delete(service: str, account: str) -> None:
+        store.pop((service, account), None)
+
+    monkeypatch.setattr(agy_adapter_mod, "_windows_keyring_read", fake_read)
+    monkeypatch.setattr(agy_adapter_mod, "_windows_keyring_write", fake_write)
+    monkeypatch.setattr(agy_adapter_mod, "_windows_keyring_delete", fake_delete)
+
+    adapter = AgyAdapter()
+    uni_acc = AccountSpec(
+        target="agy",
+        name="unified",
+        account_type="google-oauth",
+        token_data={
+            "token": {"access_token": "tok-win", "expiry": "2099-01-01T00:00:00Z"},
+            "id_token": _fake_jwt("win@example.com"),
+            "auth_method": "consumer",
+        },
+        metadata={"email": "win@example.com"},
+    )
+    adapter.apply_account(uni_acc)
+
+    active = store[(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT_LEGACY)]
+    assert active["token"]["access_token"] == "tok-win"
+    assert active["auth_method"] == "consumer"
+    assert active["id_token_email"] == "win@example.com"
+    assert (AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT_UNIFIED) not in store
+    file_data = json.loads(adapter.token_path.read_text(encoding="utf-8"))
+    assert file_data["token"]["access_token"] == "tok-win"
+
+    status = adapter.get_status()
+    assert status.active_name == "win@example.com"
+    assert status.config_path == (
+        f"Windows Credential Manager ({AGY_KEYCHAIN_SERVICE}:"
+        f"{AGY_KEYCHAIN_ACCOUNT_LEGACY})"
+    )
+
+    adapter.clear()
+    assert store == {}
+    assert not adapter.token_path.exists()
+
+
+def test_symlink_dir_entries_no_self_copy_or_dir_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = tmp_path / "src"
+    (src / "AppData" / "Local" / "Temp").mkdir(parents=True)
+    (src / "docs").mkdir()
+    (src / "docs" / "keep.txt").write_text("keep", encoding="utf-8")
+    (src / "file.txt").write_text("data", encoding="utf-8")
+    dst = src / "AppData" / "Local" / "Temp" / "xpx-run-agy-1"
+    dst.mkdir()
+
+    def boom(self: Path, target: Any, target_is_directory: bool = False) -> None:
+        raise OSError("symlink denied")
+
+    monkeypatch.setattr(Path, "symlink_to", boom)
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    no_dir_copy = tmp_path / "no-dir-copy"
+    no_dir_copy.mkdir()
+    symlink_dir_entries(src, no_dir_copy, allow_dir_copy=False)
+    assert (no_dir_copy / "file.txt").read_text(encoding="utf-8") == "data"
+    assert not (no_dir_copy / "docs").exists()
+    # dst is inside src/AppData, so the self-containing directory is skipped.
+    symlink_dir_entries(src, dst)
+    assert not (dst / "AppData").exists()
+    assert (dst / "docs" / "keep.txt").read_text(encoding="utf-8") == "keep"
+    assert (dst / "file.txt").read_text(encoding="utf-8") == "data"
+    (dst / "docs" / "self.txt").write_text("self", encoding="utf-8")
+    symlink_dir_entries(src, dst)
+    assert (dst / "docs" / "self.txt").read_text(encoding="utf-8") == "self"
+
+
+def test_symlink_dir_entries_uses_windows_junction_and_hardlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = tmp_path / "src"
+    (src / "folder").mkdir(parents=True)
+    (src / "file.txt").write_text("data", encoding="utf-8")
+    dst = tmp_path / "dst"
+    dst.mkdir()
+    junctions: list[tuple[str, str]] = []
+    links: list[tuple[str, str]] = []
+
+    def boom(self: Path, target: Any, target_is_directory: bool = False) -> None:
+        raise OSError("symlink denied")
+
+    def fake_junction(source: str, target: str) -> None:
+        junctions.append((source, target))
+
+    def fake_link(source: Any, target: Any) -> None:
+        links.append((str(source), str(target)))
+
+    monkeypatch.setattr(Path, "symlink_to", boom)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setitem(
+        sys.modules,
+        "_winapi",
+        SimpleNamespace(CreateJunction=fake_junction),
+    )
+    monkeypatch.setattr(os, "link", fake_link)
+    symlink_dir_entries(src, dst)
+    assert junctions == [
+        (os.path.abspath(src / "folder"), os.path.abspath(dst / "folder"))
+    ]
+    assert links == [(str(src / "file.txt"), str(dst / "file.txt"))]
+
+
+def test_cleanup_ephemeral_dir_does_not_follow_windows_junctions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "keep.txt").write_text("keep", encoding="utf-8")
+    tmp_home = tmp_path / "tmp-home"
+    tmp_home.mkdir()
+    junction = tmp_home / "linked"
+    junction.mkdir()
+
+    tmp_home2 = tmp_path / "tmp-home-non-empty"
+    tmp_home2.mkdir()
+    linked2 = tmp_home2 / "linked"
+    linked2.mkdir()
+    (linked2 / "keep.txt").write_text("keep", encoding="utf-8")
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        os.path,
+        "isjunction",
+        lambda p: Path(p) in (junction, linked2),
+        raising=False,
+    )
+    cleanup_ephemeral_dir(tmp_home)
+    assert not tmp_home.exists()
+    assert (real / "keep.txt").read_text(encoding="utf-8") == "keep"
+
+    cleanup_ephemeral_dir(tmp_home2)
+    assert (linked2 / "keep.txt").read_text(encoding="utf-8") == "keep"
 
 
 def test_agy_login_forces_file_storage_and_reads_unified(
